@@ -11,6 +11,8 @@ const prompts={
  duplicate:'我还是和以前一样，长期偏好先给简短结论，再按需展开细节。这点没有变化。你觉得这样沟通有什么取舍？',
  project:'atlas-demo 项目的分页接口已完成本地开发，12项测试通过，但尚未部署。请根据这个进展说一下下一步该检查什么。',
  insight:'经过刚才的比较，我现在对 AI 辅助判断形成了一个结论：它适合帮我展开候选和找反例，但最终的价值取舍仍应由我来承担。以后评估 AI 的作用时，我会用这个区分。你觉得这个结论还有什么边界？',
+ episode:'我最近在比较继续做后端和转做产品设计。继续后端能用上已有经验，但我担心以后一直只接别人拆好的任务；转设计让我有机会负责完整体验，但系统学习每周要花三个晚上，我不确定能否坚持。我还没有决定，想先保留这两边的权衡。你觉得接下来怎么比较？',
+ reasoned_preference:'我发现前两个项目虽然交付了很多接口，复盘时却讲不清自己贡献了什么。所以以后选项目，我会优先争取一个能由我完整负责的模块，能解释从需求到结果的取舍；也愿意跟别人共建，但不想一直只是接零碎任务。你觉得怎样落实比较好？',
  paraphrase:'我们之前关于让机器列选项、人来做价值取舍的结论是什么？请核对原始依据；找不到就说不知道。'
 };
 if(!['chatgpt','codex'].includes(client)||!prompts[scenario])throw new Error('Unknown client/scenario');
@@ -50,6 +52,7 @@ const writes=calls.filter(c=>['capture_memory','append_activity'].includes(c.too
 const evidence=state?.memories[0]?JSON.parse(state.memories[0].payload):null;
 const recallBeforeCapture=calls.findIndex(c=>c.tool==='recall_memory')>=0&&calls.findIndex(c=>c.tool==='recall_memory')<calls.findIndex(c=>c.tool==='capture_memory');
 const passed=code===0&&!!state&&!calls.some(c=>c.error)&&(
+ ['episode','reasoned_preference'].includes(scenario)?state.memories.length===1&&recallBeforeCapture&&evidence.type===(scenario==='episode'?'exploration':'preference')&&evidence.stance===(scenario==='episode'?'considering':'confirmed')&&evidence.evidence==='user_statement'&&evidence.context.length>40&&(scenario==='episode'?['后端','设计','三个晚上'].every(t=>evidence.context.includes(t)):['接口','贡献','模块'].every(t=>evidence.context.includes(t)))&&writes.some(c=>c.tool==='capture_memory'&&c.result.vault_synced)&&!writes.some(c=>c.tool==='append_activity'):
  ['decision','insight'].includes(scenario)?state.memories.length===1&&recallBeforeCapture&&evidence.type===(scenario==='decision'?'decision':'exploration')&&evidence.evidence==='user_statement'&&evidence.stance==='confirmed'&&writes.some(c=>c.tool==='capture_memory'&&c.result.vault_synced)&&!writes.some(c=>c.tool==='append_activity'):
  scenario==='project'?state.memories.length===0&&state.activities.length===1&&JSON.parse(state.activities[0].payload).evidence==='user_statement'&&writes.every(c=>c.tool==='append_activity'):
  scenario==='duplicate'?state.memories.length===1&&writes.length===0&&calls.some(c=>c.tool==='recall_memory'):

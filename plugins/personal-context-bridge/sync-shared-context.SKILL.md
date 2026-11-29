@@ -1,7 +1,18 @@
 ---
 name: sync-shared-context
-description: Use for everyday questions about the user's past choices, preferences, Obsidian notes, project progress, or ChatGPT/Codex handoffs (e.g. "之前怎么定的", "最近完成什么", "你还记得吗"). Proactively recall relevant context on demand and selectively record authorized lasting conclusions or verified milestones; skip raw chats and duplicates.
+description: Capture authorized personal context during ordinary advice and reflection, including reasoned preferences, concrete tradeoffs, viewpoint changes and unresolved situations. Recall relevant history on demand; save project progress to Activity. Skip bare questions and unchanged duplicates.
 ---
+
+## Conversation capture checkpoint
+
+During authorized personal discussions, evaluate the user's new information before composing the final reply, even when the immediate request is advice or analysis. Select this skill for a concrete personal tradeoff, a reasoned preference, a viewpoint change or a useful unresolved situation; a request to “remember” is not required. This checkpoint selects work, not a write quota or new authorization.
+
+- **Capture now:** the user supplies a concrete situation and their own reasons, options, change in view or an unresolved issue worth resuming. Recall the same topic, inspect existing context when needed, then capture a material new episode or conclusion under the owner's actual memory authorization. Unsettled user positions use `exploration/considering`. Do not wait for certainty or the end of a chat.
+- **Skip:** bare questions, generic options supplied only by the assistant, unchanged evidence and casual remarks. A concrete personal exploration is not generic brainstorming merely because the user has not decided. “This was already discussed” is not sufficient to skip new reasons or a distinct episode; compare the saved context.
+- **Keep the reasoning:** when the visible conversation contains it, `context` must preserve the triggering situation, the user's reasons/tradeoffs or change in view, and the present position/open question. Preserve concrete constraints that change future advice. “The user discussed this and authorized memory” records none of that; do not use it in place of the available context. Keep a simple preference simple when no further background was actually given. Never manufacture missing reasons or feelings.
+- **Complete the tool action:** a promise to remember, an Activity about a personal preference, or a native-memory update is not a completed `capture_memory`. Check the returned `vault_synced`. If a qualifying write was attempted, state its actual outcome briefly in the reply; if blocked, state the actual missing permission/tool or pending sync. Skips need no ceremonial notice. Do not claim automatic capture passed from a prompted test.
+
+Examples (apply only to the user's real evidence; never submit these examples): a user compares staying in backend work with design, gives reasons for each and remains undecided → save the situation as considering; “list backend versus design pros and cons” with no personal context → no memory. “After two projects I could not explain my contribution, so I want a module I own” → preserve the project experience as the stated reason for that preference, without inventing a separate biography or duplicate Activity.
 
 # Shared activity
 
@@ -11,9 +22,9 @@ Evaluate these triggers during ordinary dialogue; the user need not explicitly s
 
 - **Past user decisions, preferences, or history** ("我之前怎么定的", "上次聊过什么", "你还记得吗"): call `recall_memory` with a focused query; live-read the specific source when needed. Do not present native ChatGPT memory as proof of an Obsidian read.
 - **Resuming a project or cross-Agent handoff** ("继续这个项目", "Codex 最近做了什么", "我现在还有什么待办"): call `get_activity_context` for the relevant project and `recall_memory` only for relevant personal context. Attribute actual actions, user statements and proposals separately.
-- **A new durable non-sensitive personal decision/preference/reusable exploration conclusion**: within existing owner authorization, recall the topic to check duplication and then `capture_memory` only if there is a material new conclusion. Do not require "记住" every time; do not save raw dialogue.
+- **A new durable non-sensitive personal decision/preference/reusable exploration conclusion**: within existing owner authorization, recall the topic to check duplication and then `capture_memory` for a material new conclusion or substantive unresolved personal episode. Do not require "记住" every time; do not save raw dialogue.
 - **Verified project milestones, decisions and blockers**: use `append_activity` once for a meaningful change, with source evidence; do not mark suggestions as shipped.
-- **General knowledge, unresolved ideas, or repeated statements**: answer normally; do not force a memory lookup or write.
+- **General knowledge, bare questions, generic brainstorming, or unchanged repeated evidence**: answer normally; no forced write. Substantive personal situations remain eligible even when unresolved.
 
 This is selection guidance, not proof of client-side Skill auto-loading. An accessible MCP tool does not establish which Skill (if any) the host loaded. When updating an installed Skill, inspect its actual current contents and merge this guidance while preserving **all** existing custom rules and supporting files; the repository copy is not proof of the installed contents.
 
