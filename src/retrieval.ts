@@ -41,7 +41,7 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  const output=/素材|原话|写过|写(?:一篇|文章)|source material|quotes|writing/i.test(q);
  const status=/下一步|进展|做到哪|还(?:缺|没)|继续|接着|目前|现在|next step|status|resume work/i.test(q);
  const source=/简历|履历|手册|宪法|投资.*(?:规则|纪律|原则)|\.md\b|\bresume\b|\bhandbook\b/i.test(q);
- let intent=annual?'retrospective':explicitHistory?'decision-history':output?'output-material':status?'project-continuation':source?'current-source':'discovery';
+ let intent=annual?'retrospective':explicitHistory?'decision-history':output?'output-material':source?'current-source':status?'project-continuation':'discovery';
  const effective:RecallOptions={...options,...(explicitHistory&&raw.mode===undefined&&!o.as_of?{mode:'timeline' as const}:{}),...((explicitHistory||annual)&&raw.detail===undefined?{detail:'context' as const}:{})};
  const baseline=await recallMemory(env,effective);steps.push({route:'lexical',query:q,matches:baseline.matches.length});
  const bundles:Hit[][]=[],live:Hit[]=[];
@@ -80,7 +80,7 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  if(!o.types?.length&&!annual&&!historicalBoundary){
   const freshness=await indexStatus(env);
   if(freshness.root===env.WEBDAV_ROOT){
-   const titleQuery=q.replace(/我以前|我过去|我们|我的|为什么|是什么|什么|怎么|哪些|下一步|当初|当时|找一下|帮我|请|关于|这个项目|这篇文章|现在|以前|记录|做到哪里|做到哪|还缺|还没|出发前|要做/g,' ').replace(/\b(?:status|next steps?|current|why)\b/gi,' ').trim()||q;
+   const titleQuery=q.replace(/我以前|我过去|我们|我的|为什么|是什么|什么|怎么|哪些|下一步|当初|当时|找一下|帮我|请|关于|这个项目|这篇文章|目前|现在|以前|记录|做到哪里|做到哪|还缺|还没|出发前|要做/g,' ').replace(/\b(?:status|next steps?|current|why)\b/gi,' ').trim()||q;
    const terms=queryTerms(titleQuery),extra=aliases.filter(a=>a.when.test(q)).flatMap(a=>a.words);
    const tokens=candidateTerms({...terms,exact:[...terms.exact,...extra]}).sort((a,b)=>b.weight-a.weight).slice(0,80);
    const focus=candidateTerms({exact:(o.focus||[]).map(s=>s.normalize('NFKC').toLowerCase()),expanded:[],groups:[],grams:[]});
@@ -97,7 +97,8 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
     const base=r.path.split('/').at(-1)!.replace(/\.md$/i,'');
     const exactAlias=extra.some(a=>normalizeRecallText(base)===a);
     const current=(intent==='current-source'||intent==='project-continuation');
-    return {...r,rank:score('',r.path)+r.lexical+(exactAlias?200:0)-(backup.test(r.path)?1000:0)-(current&&historical.test(r.path)?300:0)};
+    const planning=current&&/成果|量化|贡献|结果|achievements|metrics/i.test(q)&&/规划|计划|待办|需要积累|建议|分析|草案|plan|draft/i.test(r.path);
+    return {...r,rank:score('',r.path)+r.lexical+(exactAlias?200:0)-(backup.test(r.path)?1000:0)-(current&&historical.test(r.path)?300:0)-(planning?180:0)};
    }).sort((a,b)=>b.rank-a.rank||a.path.localeCompare(b.path));
    steps.push({route:'filename-discovery',query:q,matches:candidates.length});
    // For unconstrained project continuation only live-read notes naming the resolved entity.
@@ -138,7 +139,7 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  if(compactActivity?.truncated)gaps.push('Project context was compacted; read Activity sources or paginate for full task coverage.');
  if(anyTruncated)gaps.push('At least one discovery/candidate set was capped; missing evidence is not proof of absence.');
  if(!matches.length)gaps.push('No attributable evidence found on the attempted routes.');
- if(!eligible.length&&status)gaps.push('No unambiguous project ID matched the question; no project state was inferred.');
+ if(!eligible.length&&intent==='project-continuation')gaps.push('No unambiguous project ID matched the question; no project state was inferred.');
  return {...baseline,query:q,matches,insufficient_evidence:matches.length===0,candidate_truncated:anyTruncated,conflicts:baseline.conflicts||matches.some(h=>h.conflict),
   ...(compactActivity?{project_context:compactActivity}:{}),source_verifications:verifications,routing:{strategy:'auto',intent,projects:eligible.map(p=>p.project),steps,gaps:[...new Set(gaps)],limits:{recall_passes:3,live_reads:2,activity_lookups:1},planner:'Bounded rule-based routing over the question and source catalog; round-robin fusion across evidence routes, not a semantic model. Explicit filters remain in force.'}};
 }

@@ -115,3 +115,14 @@ test('automatic byte budget retains indexed evidence when a source is oversized 
   assert.ok(grew.matches.length);assert.ok(grew.routing.gaps.some(s=>s.includes('verification failed')));
  }finally{f.sql.close();}
 });
+
+test('current source questions outrank generic status cues and plans are not treated as achieved results',async()=>{
+ const f=setup();try{
+  note(f,'职业/简历与月度回顾/2026-01-01.md','已测量的性能成果，仍须核验贡献和样本。');
+  note(f,'职业/需要积累的简历亮点.md','未来计划，尚未实现。');
+  const r=await retrieveContext(f.env,{query:'更新履历，目前哪些量化成果有证据？'},localReader(f));
+  assert.equal(r.routing.intent,'current-source');
+  assert.equal(r.matches[0].id,'职业/简历与月度回顾/2026-01-01.md');
+  assert.ok(!r.routing.gaps.some(s=>s.includes('project ID')));
+ }finally{f.sql.close();}
+});
