@@ -1,0 +1,359 @@
+{
+  "schema_version": "1.0",
+  "title": "Obsidian Context Bridge — Personal Recall Quality Benchmark",
+  "created_at": "2026-12-03",
+  "language": "zh-CN",
+  "cases_count": 30,
+  "privacy_note": "This public benchmark contains natural-language test prompts and Obsidian vault-relative source paths only. It intentionally excludes note excerpts, personal financial figures, contact details, credentials, and raw conversation transcripts. Review paths before mirroring this file outside the owner's repository.",
+  "evaluation_contract": {
+    "evaluator": "scripts/evaluate-consumption.ts",
+    "input_contract": "Each case uses id, query, origin and expected (array of required evidence groups; each group is an array of alternative vault-relative Markdown paths).",
+    "automatic_route": "The automatic variant must receive only the original query and result limit. Do not pass case-specific focus, probes, expected paths or source labels to the router.",
+    "scoring": "Evidence-group coverage at top 5, per-case coverage, source-line provenance and candidate_truncated. This measures source retrieval, not final-answer correctness.",
+    "split_policy": "All cases are curated development/regression cases. None is claimed to be a blind held-out test set. Freeze this version before tuning; create a separate private held-out set for independent acceptance."
+  },
+  "cases": [
+    {
+      "id": "aicr-current-strategy",
+      "category": "project-state",
+      "query": "我现在做的 AI CR 到底想解决什么问题，当前采取什么方式？",
+      "origin": "2026-12-01 AI-CR 项目上下文与策略讨论",
+      "expected": [
+        [
+          "Agent共享/个人记忆/事件/ai-cr-strategy-and-current-state-20261201.md"
+        ]
+      ]
+    },
+    {
+      "id": "aicr-next-step-escape-analysis",
+      "category": "project-next-step",
+      "query": "AI CR 下一步要怎么判断审查漏掉的问题？之前说的逃逸分析具体要查什么？",
+      "origin": "2026-12-01 AI-CR 后续工作讨论",
+      "expected": [
+        [
+          "Agent共享/活动记录/aicr-escape-analysis-plan-20261201.md"
+        ],
+        [
+          "Agent共享/个人记忆/事件/ai-cr-strategy-and-current-state-20261201.md"
+        ]
+      ]
+    },
+    {
+      "id": "aicr-incremental-review-status",
+      "category": "project-history",
+      "query": "之前为了缩短 CR 审查时间做过什么验证？结果到底证明了什么、没证明什么？",
+      "origin": "2026-11-24 AICR 增量审查实验",
+      "expected": [
+        [
+          "Agent共享/活动记录/ai-cr-incremental-smoke-20261124-110702.md"
+        ]
+      ]
+    },
+    {
+      "id": "aicr-claude-ship-judgment",
+      "category": "decision-rationale",
+      "query": "研究 Claude Ship 之后，我对代码审查是否还需要人工参与有什么判断？",
+      "origin": "2026-12-01 AI-CR 战略讨论",
+      "expected": [
+        [
+          "Agent共享/个人记忆/事件/ai-cr-strategy-and-current-state-20261201.md"
+        ]
+      ]
+    },
+    {
+      "id": "baidu-ai-engineering-directions",
+      "category": "project-state",
+      "query": "我在百度想推进的两条 AI 工程方向分别是什么？",
+      "origin": "2026-11-30 百度 AI 工程方向讨论",
+      "expected": [
+        [
+          "Agent共享/个人记忆/事件/baidu-ai-engineering-goals-20261130.md"
+        ]
+      ]
+    },
+    {
+      "id": "resume-current-pillars",
+      "category": "source-discovery",
+      "query": "我现在简历的核心结构是什么？百度经历准备怎么组织？",
+      "origin": "2026-11-30 简历定位确认",
+      "expected": [
+        [
+          "Agent共享/活动记录/resume-positioning-confirmed-v2-20261130.md"
+        ],
+        [
+          "职业与工作/简历与月度回顾/2026-11-30.md"
+        ]
+      ]
+    },
+    {
+      "id": "resume-kooko-performance",
+      "category": "source-discovery",
+      "query": "我在百度 Kooko 上做了哪些性能优化，当前有哪些量化结果？",
+      "origin": "2026-11-30 简历基线",
+      "expected": [
+        [
+          "职业与工作/简历与月度回顾/2026-11-30.md"
+        ]
+      ]
+    },
+    {
+      "id": "resume-ai-balance",
+      "category": "decision-history",
+      "query": "之前担心简历里的 AI 内容不够强，最后是怎么调整定位的？",
+      "origin": "2026-11-29/30 简历讨论",
+      "expected": [
+        [
+          "Agent共享/活动记录/resume-ai-rebalance-20261130.md"
+        ],
+        [
+          "Agent共享/活动记录/resume-positioning-confirmed-v2-20261130.md"
+        ]
+      ]
+    },
+    {
+      "id": "job-search-target",
+      "category": "current-decision",
+      "query": "我下一轮找工作准备投什么方向、目标薪资和城市是什么？",
+      "origin": "2026-12-01 求职计划确认",
+      "expected": [
+        [
+          "Agent共享/活动记录/coding-agent-job-search-kickoff-20261201.md"
+        ]
+      ]
+    },
+    {
+      "id": "job-search-constraints",
+      "category": "current-decision",
+      "query": "我这次打算裸辞找工作，还是先留在职场拿到合适机会再走？",
+      "origin": "2026-12-01 求职计划确认",
+      "expected": [
+        [
+          "Agent共享/活动记录/coding-agent-job-search-kickoff-20261201.md"
+        ]
+      ]
+    },
+    {
+      "id": "career-frontend-rationale",
+      "category": "decision-rationale",
+      "query": "我最初为什么选择做前端开发？除了就业机会，还有什么个人原因？",
+      "origin": "职业选择历史笔记",
+      "expected": [
+        [
+          "人生规划与复盘/阶段复盘/分析：发展目标、职业选择.md"
+        ]
+      ]
+    },
+    {
+      "id": "career-old-offer-rationale",
+      "category": "decision-history",
+      "query": "之前选择百度 offer 时，我当时看重的方向和理由是什么？",
+      "origin": "2026 年第二轮求职历史记录",
+      "expected": [
+        [
+          "职业与工作/求职/历史轮次/第二轮/offer选择的理由.md"
+        ]
+      ]
+    },
+    {
+      "id": "career-longer-term-direction",
+      "category": "decision-history",
+      "query": "我之前对职业发展和生活目标有哪些阶段性反思？",
+      "origin": "阶段复盘历史笔记",
+      "expected": [
+        [
+          "人生规划与复盘/阶段复盘/近半年的收获和下一步方向.md"
+        ],
+        [
+          "人生规划与复盘/自我认识与状态/我现在的问题，心比较乱.md"
+        ]
+      ]
+    },
+    {
+      "id": "alibaba-performance-achievement",
+      "category": "achievement-recall",
+      "query": "我在阿里做过的性能优化项目，核心指标和我承担的角色是什么？",
+      "origin": "第一轮求职项目材料",
+      "expected": [
+        [
+          "职业与工作/求职/历史轮次/第一轮/Y 0409后二轮面试学习/项目/1性能优化.md"
+        ]
+      ]
+    },
+    {
+      "id": "prior-ai-coding-practice",
+      "category": "achievement-recall",
+      "query": "我之前在团队里怎么实践 AI Coding？SDD 和 Skill 有什么实际结果？",
+      "origin": "第一轮求职项目材料",
+      "expected": [
+        [
+          "职业与工作/求职/历史轮次/第一轮/Y 0409后二轮面试学习/项目/4AI Coding — 体现前沿认知.md"
+        ]
+      ]
+    },
+    {
+      "id": "prior-fullstack-agent",
+      "category": "achievement-recall",
+      "query": "我以前做过什么跨前后端的 AI 排查工具？解决了什么问题？",
+      "origin": "第一轮求职项目材料",
+      "expected": [
+        [
+          "职业与工作/求职/历史轮次/第一轮/Y 0409后二轮面试学习/项目/3全栈开发 + AI Agent.md"
+        ]
+      ]
+    },
+    {
+      "id": "annual-context-accumulation",
+      "category": "annual-reflection",
+      "query": "2026 年我个人记录和使用 AI 的方式发生了什么变化？",
+      "origin": "2026-12-02 年度复盘讨论",
+      "expected": [
+        [
+          "Agent共享/个人记忆/事件/personal-context-accumulation-2026-reflection-20261202.md"
+        ]
+      ]
+    },
+    {
+      "id": "annual-ai-judgment-shift",
+      "category": "annual-reflection",
+      "query": "四年前和现在相比，我对 AI 会替代写作、绘画这件事的判断有什么变化？",
+      "origin": "2026-12-01 ChatGPT 四周年文章讨论",
+      "expected": [
+        [
+          "Agent共享/个人记忆/事件/ai-verifiability-artistic-judgment-shift-20261201.md"
+        ]
+      ]
+    },
+    {
+      "id": "travel-planning-principle",
+      "category": "preference-recall",
+      "query": "以后帮我规划旅行时，应该优先优化什么，而不是追求什么？",
+      "origin": "2026-11-24 旅行规划偏好确认",
+      "expected": [
+        [
+          "Agent共享/个人记忆/事件/travel_quality_20261124.md"
+        ]
+      ]
+    },
+    {
+      "id": "travel-experience-vs-checklist",
+      "category": "decision-rationale",
+      "query": "我为什么觉得旅行不应该只是去景点拍照打卡？",
+      "origin": "旅行与消费主义旅游思考笔记",
+      "expected": [
+        [
+          "随想与观点/人生与生活/从文化资本转向内在体验，是远离消费主义旅游的好办法.md"
+        ]
+      ]
+    },
+    {
+      "id": "obsidian-routing-live-validation",
+      "category": "project-state",
+      "query": "Obsidian 自动检索路由上线后，线上验证实际覆盖了哪些路径？有哪些限制？",
+      "origin": "2026-12-02 自动路由生产验收",
+      "expected": [
+        [
+          "Agent共享/活动记录/ocb-automatic-router-first-live-20261203.md"
+        ]
+      ]
+    },
+    {
+      "id": "obsidian-pr-merge",
+      "category": "project-history",
+      "query": "Obsidian 自动路由 PR 最后有没有合并？合并了什么，CI 验证情况如何？",
+      "origin": "2026-12-03 PR #4 合并记录",
+      "expected": [
+        [
+          "Agent共享/活动记录/ocb-auto-retrieval-pr4-merged-20261203.md"
+        ]
+      ]
+    },
+    {
+      "id": "obsidian-recall-baseline",
+      "category": "known-failure",
+      "query": "最近对 Obsidian 召回做基线检查，实际发现了哪些问题？",
+      "origin": "2026-12-02 召回基线评估",
+      "expected": [
+        [
+          "Agent共享/活动记录/ocb-consumption-baseline-20261203.md"
+        ]
+      ]
+    },
+    {
+      "id": "obsidian-eval-scope",
+      "category": "project-requirement",
+      "query": "之前我要求升级 Obsidian eval 时，明确提出要测哪三个方面？",
+      "origin": "2026-11-30 eval 升级范围记录",
+      "expected": [
+        [
+          "Agent共享/活动记录/ocb-eval-upgrade-scope-20261130-01a22bdb.md"
+        ]
+      ]
+    },
+    {
+      "id": "client-natural-trigger",
+      "category": "known-failure",
+      "query": "之前在不同客户端做自然触发验收，哪些测试通过，哪些没有通过？",
+      "origin": "2026-11-21 客户端自然触发验收",
+      "expected": [
+        [
+          "Agent共享/活动记录/codex-v3-natural-trigger-acceptance-20261121.md"
+        ]
+      ]
+    },
+    {
+      "id": "memory-capture-checkpoint",
+      "category": "project-history",
+      "query": "个人记忆捕获规则最近一次升级做了什么，哪些部分还没验证？",
+      "origin": "2026-11-29 记忆捕获升级",
+      "expected": [
+        [
+          "Agent共享/活动记录/memory-capture-checkpoint-upgrade-20261129.md"
+        ]
+      ]
+    },
+    {
+      "id": "obsidian-v3-prod-history",
+      "category": "project-history",
+      "query": "个人记忆系统 V3 当时如何迁移上线，迁移后还有什么未完成验收？",
+      "origin": "2026-11-21 V3 生产迁移记录",
+      "expected": [
+        [
+          "Agent共享/活动记录/codex-v3-prod-b2d239d-20261121-phase2.md"
+        ]
+      ]
+    },
+    {
+      "id": "obsidian-consumption-release",
+      "category": "project-state",
+      "query": "Obsidian 召回消费升级最近实际上线了哪些能力？",
+      "origin": "2026-12-02 消费质量升级记录",
+      "expected": [
+        [
+          "Agent共享/活动记录/ocb-consumption-released-20261203.md"
+        ]
+      ]
+    },
+    {
+      "id": "creator-project-management",
+      "category": "decision-history",
+      "query": "我为什么想把项目、文章、摄影内容放进一个统一管理系统？后来做了哪些结构调整？",
+      "origin": "Builder & Writer 管理实践素材",
+      "expected": [
+        [
+          "mh事业-Builder与Writer/1-灵感与素材/参考资料（不用管）/用Obsidian和AI统一管理项目与发布-实践素材.md"
+        ]
+      ]
+    },
+    {
+      "id": "ai-review-not-equal-no-human-review",
+      "category": "decision-rationale",
+      "query": "AI 自动审查上线后，是不是意味着人就不需要做代码审查了？我之前的判断是什么？",
+      "origin": "2026-12-01 AI-CR 战略讨论",
+      "expected": [
+        [
+          "Agent共享/个人记忆/事件/ai-cr-strategy-and-current-state-20261201.md"
+        ]
+      ]
+    }
+  ]
+}
