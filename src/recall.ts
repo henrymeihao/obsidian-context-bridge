@@ -3,7 +3,7 @@ import { memoryDB, memoryTypes, publicMemory, renderMemory, type MemoryRow } fro
 import { activityPath, renderEvent } from './activity.js';
 import { indexStatus, sourceReference, type SearchEnv } from './search.js';
 
-export const recallSchema=z.object({query:z.string().trim().min(1).max(500),topics:z.array(z.string().regex(/^[a-z0-9][a-z0-9_-]{1,79}$/)).max(12).optional(),types:z.array(memoryTypes).max(6).optional(),
+export const recallSchema=z.object({query:z.string().trim().min(1).max(500),focus:z.array(z.string().trim().min(2).max(80)).min(1).max(8).optional().describe('Optional literal topic/entity alternatives. At least one must occur in source text or title before candidate limiting. Preserve user entities; not a semantic rewrite. Omit for broad discovery; no matches means unknown coverage.'),topics:z.array(z.string().regex(/^[a-z0-9][a-z0-9_-]{1,79}$/)).max(12).optional(),types:z.array(memoryTypes).max(6).optional(),
   from:z.string().datetime({offset:true}).optional(),to:z.string().datetime({offset:true}).optional(),
   mode:z.enum(['current','timeline']).default('current'),detail:z.enum(['summary','context']).default('summary').describe('summary: compact conclusions; context: also return saved personal-memory situations, reasoning and unresolved questions. Original evidence still requires reading source_refs when accessible.'),as_of:z.string().datetime({offset:true}).optional(),limit:z.number().int().min(1).max(50).default(10)}).strict()
   .refine(v=>!v.from||!v.to||Date.parse(v.from)<=Date.parse(v.to),'Invalid time range');
@@ -23,6 +23,11 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,observe?:(eve
   const previewChars=/\bphase \d+\b/.test(terms.exact[0]||'')?recallLimits.notePreviewChars:0;
   mark('expand_compile',tokens.length);
   const match=(column:string,lowered=false)=>{const text=lowered?column:`lower(${column})`;return `(CASE WHEN json_extract(value,'$.boundary') THEN (' '||${text}||' ') GLOB ('*[^a-z0-9]'||json_extract(value,'$.term')||'[^a-z0-9]*') ELSE instr(${text},json_extract(value,'$.term'))>0 END)`;};
+  // Parameterized literal entity gate, before each store's LIMIT. No query fan-out.
+  // Use the same width/case spellings as lexical retrieval; no synonym invention.
+  const focusTokens=o.focus?.flatMap(term=>candidateTerms({exact:[term.normalize('NFKC').toLowerCase()],expanded:[],groups:[],grams:[]}));
+  const focus=(body:string,title:string)=>focusTokens?` AND EXISTS (SELECT 1 FROM json_each(?) WHERE ${match(body)} OR ${match(title)})`:'';
+  const focusParams=focusTokens?[JSON.stringify(focusTokens)]:[];
   const lexical=(body:string,title:string,summary?:string)=>`(SELECT COALESCE(SUM((CASE WHEN ${match(title)} THEN 4 ${summary?`WHEN ${match(summary)} THEN 2`:''} ELSE 1 END)*json_extract(value,'$.weight')),0) FROM json_each(?) WHERE ${match(body)} OR ${match(title)})`;
   const time=(column:string)=>`${column}>=? AND ${column}<=?`;
   const from=o.from?new Date(o.from).toISOString():'',to=o.to?new Date(o.to).toISOString():'9999';
@@ -30,11 +35,11 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,observe?:(eve
   const memoryCurrent=`json_extract(m.payload,'$.valid_from')<=? AND (json_extract(m.payload,'$.valid_until') IS NULL OR json_extract(m.payload,'$.valid_until')>?) AND NOT EXISTS (SELECT 1 FROM personal_memory c WHERE c.vault=m.vault AND c.supersedes=m.memory_id AND json_extract(c.payload,'$.valid_from')<=?)`;
   const memory=await db.prepare(`SELECT m.*,${lexical("json_extract(m.payload,'$.summary')||' '||json_extract(m.payload,'$.context')",'m.topic',"json_extract(m.payload,'$.summary')")} AS lexical FROM personal_memory m WHERE m.vault=? AND ${time('m.occurred_at')}
     AND (?='[]' OR m.topic IN (SELECT value FROM json_each(?))) AND (?='[]' OR m.type IN (SELECT value FROM json_each(?))) ${current?'AND '+memoryCurrent:''}
-    AND lexical>0 ORDER BY lexical DESC,m.memory_id LIMIT ${cap}`).bind(JSON.stringify(tokens),env.WEBDAV_ROOT,from,to,JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),JSON.stringify(o.types||[]),JSON.stringify(o.types||[]),...(current?[at,at,at]:[])).all<MemoryRow>();
+    ${focus("json_extract(m.payload,'$.summary')||' '||json_extract(m.payload,'$.context')",'m.topic')} AND lexical>0 ORDER BY lexical DESC,m.memory_id LIMIT ${cap}`).bind(JSON.stringify(tokens),env.WEBDAV_ROOT,from,to,JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),JSON.stringify(o.types||[]),JSON.stringify(o.types||[]),...(current?[at,at,at]:[]),...focusParams).all<MemoryRow>();
   mark('memory_sql',memory.results.length);
   const activity= o.types?.length ? {results:[]} : await db.prepare(`SELECT a.*,${lexical("json_extract(a.payload,'$.summary')||' '||json_extract(a.payload,'$.details')","a.project||' '||json_extract(a.payload,'$.task_name')||' '||json_extract(a.payload,'$.project_name')","json_extract(a.payload,'$.summary')")} AS lexical FROM shared_activity a WHERE a.vault=? AND ${time('a.occurred_at')}
     AND (?='[]' OR a.project IN (SELECT value FROM json_each(?))) ${current?`AND a.occurred_at<=? AND NOT EXISTS (SELECT 1 FROM shared_activity c WHERE c.vault=a.vault AND json_extract(c.payload,'$.supersedes')=a.event_id AND c.occurred_at<=?) AND NOT EXISTS (SELECT 1 FROM shared_activity n WHERE n.vault=a.vault AND n.project=a.project AND n.task_id=a.task_id AND n.occurred_at<=? AND json_extract(n.payload,'$.evidence') IN ('user_statement','observed_action') AND (n.occurred_at>a.occurred_at OR (n.occurred_at=a.occurred_at AND n.event_id>a.event_id)))`:''}
-    AND lexical>0 ORDER BY lexical DESC,a.event_id LIMIT ${cap}`).bind(JSON.stringify(tokens),env.WEBDAV_ROOT,from,to,JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),...(current?[at,at,at]:[])).all<{payload:string;event_id:string;occurred_at:string;recorded_at:string;vault_synced:number;project:string;task_id:string}>();
+    ${focus("json_extract(a.payload,'$.summary')||' '||json_extract(a.payload,'$.details')","a.project||' '||json_extract(a.payload,'$.task_name')||' '||json_extract(a.payload,'$.project_name')")} AND lexical>0 ORDER BY lexical DESC,a.event_id LIMIT ${cap}`).bind(JSON.stringify(tokens),env.WEBDAV_ROOT,from,to,JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),...(current?[at,at,at]:[]),...focusParams).all<{payload:string;event_id:string;occurred_at:string;recorded_at:string;vault_synced:number;project:string;task_id:string}>();
   mark('activity_sql',activity.results.length);
   const freshness=await indexStatus(env),root=freshness.root;
   mark('freshness_sql',2);
@@ -49,8 +54,9 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,observe?:(eve
     FROM notes WHERE ${time("COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',modified),indexed_at)")}
     AND (?='[]' OR EXISTS (SELECT 1 FROM json_each(?) WHERE instr(lower(notes.path),value)>0 OR instr(lower(notes.content),value)>0))
     AND NOT (path='Agent共享/最近动态.md' OR path LIKE 'Agent共享/活动记录/%' OR path LIKE 'Agent共享/项目/%' OR path LIKE 'Agent共享/个人记忆/事件/%' OR path LIKE 'Agent共享/个人记忆/主题/%')
+    ${focus('notes.content','notes.path')}
     ) SELECT path,modified,indexed_at,preview,json_extract(evidence,'$.matched') AS matched,json_extract(evidence,'$.score') AS lexical
-    FROM candidates WHERE lexical>0 ORDER BY lexical DESC,path LIMIT ${cap}`).bind(JSON.stringify(tokens),from,to,JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[])).all<{path:string;preview:string;matched:string;modified:string|null;indexed_at:string}>();
+    FROM candidates WHERE lexical>0 ORDER BY lexical DESC,path LIMIT ${cap}`).bind(JSON.stringify(tokens),from,to,JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),...focusParams).all<{path:string;preview:string;matched:string;modified:string|null;indexed_at:string}>();
   mark('notes_sql',notes.results.length);
   type Hit={kind:string;id:string;topic:string;type:string;summary:string;score:number;source:ReturnType<typeof sourceReference>;occurred_at:string|null;recorded_at:string|null;evidence:string;stance:string;vault_synced:boolean|null;indexed_at:string|null;conflict:boolean;revision?:number;source_refs?:string[];context?:string;context_source?:ReturnType<typeof sourceReference>};
   const hits:Hit[]=[];
@@ -99,20 +105,21 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,observe?:(eve
       COALESCE((SELECT location FROM (SELECT instr(lower(text),json_extract(value,'$.term')) AS location,
         CASE WHEN instr(lower(normalized.path),json_extract(value,'$.term'))>0 THEN 1 ELSE 0 END AS in_title,
         json_extract(value,'$.weight') AS weight,length(json_extract(value,'$.term')) AS size FROM json_each(?) WHERE instr(lower(text),json_extract(value,'$.term'))>0)
-        ORDER BY in_title DESC,weight DESC,size DESC LIMIT 1),1) AS pos
+        ORDER BY in_title DESC,weight DESC,size DESC LIMIT 1),1+length(text)-length(ltrim(text,char(10)||char(9)||' '))) AS pos
       FROM normalized)
       SELECT path,1+length(substr(text,1,pos-1))-length(replace(substr(text,1,pos-1),char(10),'')) AS line,
         substr(substr(text,pos,${recallLimits.excerptChars}),1,CASE WHEN instr(substr(text,pos,${recallLimits.excerptChars}),char(10))>0 THEN instr(substr(text,pos,${recallLimits.excerptChars}),char(10))-1 ELSE ${recallLimits.excerptChars} END) AS excerpt FROM located`)
       .bind(JSON.stringify(versions),JSON.stringify(tokens)).all<{path:string;line:number;excerpt:string}>();
-    for(const row of excerpts.results){const hit=selected.find(h=>h.kind==='note'&&h.id===row.path)!;hit.summary=row.excerpt;hit.source=sourceReference(row.path,row.line,row.line);}
-    const read=new Set(excerpts.results.map(r=>r.path));
+    const usable=excerpts.results.filter(row=>row.excerpt.trim());
+    for(const row of usable){const hit=selected.find(h=>h.kind==='note'&&h.id===row.path)!;hit.summary=row.excerpt;hit.source=sourceReference(row.path,row.line,row.line);}
+    const read=new Set(usable.map(r=>r.path));
     for(let i=selected.length-1;i>=0;i--)if(selected[i].kind==='note'&&!read.has(selected[i].id)){selected.splice(i,1);sourceChanged=true;}
   }
   mark('excerpt_sql',paths.length);
   const viewConflicts=await db.prepare("SELECT topic,sync_error FROM memory_views WHERE vault=? AND sync_error IS NOT NULL AND (?='[]' OR topic IN (SELECT value FROM json_each(?))) LIMIT 20").bind(env.WEBDAV_ROOT,JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[])).all();
   mark('view_conflicts_sql',viewConflicts.results.length);
   const stale=!freshness.lastFullScanAt||Date.now()-Date.parse(freshness.lastFullScanAt)>15*60000||!freshness.sync?.complete;
-  return {query:o.query,mode:o.mode,detail:o.detail,as_of:at,matches:selected,insufficient_evidence:selected.length===0,
+  return {query:o.query,...(o.focus?{focus:o.focus}:{}),mode:o.mode,detail:o.detail,as_of:at,matches:selected,insufficient_evidence:selected.length===0,
     conflicts:unique.some(h=>h.conflict),view_conflicts:viewConflicts.results,candidate_truncated:sourceChanged||allTokens.length>tokens.length||[memory,activity,notes].some(s=>s.results.length===cap),
     freshness:{notes: freshness,notes_stale:stale,notes_root_matches:root===env.WEBDAV_ROOT,memory_activity:'Live D1 submitted records; independent of note index. Pending vault files are not live citations.'},
     coverage:'Only submitted memories/activities and indexed permitted Markdown. Unseen chats are not collected. No match is insufficient evidence, not proof of no history. Types filters select personal-memory types; topics filter stable Memory topics, Activity projects and note text/path. Notes are unclassified evidence, never automatically current facts.',

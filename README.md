@@ -26,6 +26,8 @@
 
 ## 跨 Agent 接续示例
 
+按决策、项目接续、创作素材三个场景使用记录，以及可选主题约束 `focus`、本地证据评估和验收边界，见[场景化召回与消费](docs/consumption-quality.md)。
+
 1. Codex 完成一项实际工作，用 `append_activity` 保存项目、任务、结果、依据与下一步。
 2. ChatGPT 新会话用 `get_activity_context(project="demo-project")` 读取最新记录，必要时回读原 Markdown。
 3. ChatGPT 将讨论建议按 `assistant_proposal / planned` 记录，不能把它写成用户决定或已完成工作。
