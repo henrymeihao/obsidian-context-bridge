@@ -120,6 +120,14 @@ test('fresh OAuth + PKCE + MCP read, scoped append and idempotent retry', async 
   assert.equal(activity.sql.prepare('SELECT COUNT(*) AS n FROM personal_memory').get().n,1);
   const recalled=await rpc(token,'tools/call',{name:'recall_memory',arguments:{query:'career transition'}});
   assert.equal(JSON.parse(recalled.result.content[0].text).matches[0].id,memory.memory_id);
+  const routed=await rpc(token,'tools/call',{name:'recall_memory',arguments:{query:'demo-project 下一步怎么做？'}});
+  assert.ok(!routed.result.isError,JSON.stringify(routed));
+  const routedEvidence=JSON.parse(routed.result.content[0].text);
+  assert.equal(routedEvidence.routing.strategy,'auto');
+  assert.ok(routedEvidence.routing.steps.some(s=>s.route==='live-activity'));
+  assert.equal(routedEvidence.project_context.tasks[0].event_id,event.event_id);
+  const why=JSON.parse((await rpc(token,'tools/call',{name:'recall_memory',arguments:{query:'为什么考虑 career change？'}})).result.content[0].text);
+  assert.equal(why.mode,'timeline');assert.equal(why.detail,'context');
   const invalidMemory=await rpc(memoryWriter,'tools/call',{name:'capture_memory',arguments:{...memory,memory_id:'oauth_memory_bad',evidence:'inference',stance:'confirmed'}});
   assert.equal(invalidMemory.result.isError,true);
   assert.equal((await rpc(memoryWriter,'tools/call',{name:'append_activity',arguments:event})).result.isError,true);

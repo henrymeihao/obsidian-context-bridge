@@ -1,0 +1,144 @@
+import {z} from 'zod';
+import {recallMemory,recallSchema,type RecallOptions} from './recall.js';
+import {getActivityContext} from './activity.js';
+import {readNote,safeParts} from './read.js';
+import {indexStatus,type SearchEnv} from './search.js';
+import {queryTerms,candidateTerms,normalizeRecallText,compileRelevance} from './recall-query.js';
+
+export const retrievalSchema=z.object({...recallSchema.shape,mode:z.enum(['current','timeline']).optional(),detail:z.enum(['summary','context']).optional(),strategy:z.enum(['auto','lexical']).default('auto')}).strict()
+ .refine(v=>!v.from||!v.to||Date.parse(v.from)<=Date.parse(v.to),'Invalid time range');
+export type RetrievalOptions=z.input<typeof retrievalSchema>;
+type Result=Awaited<ReturnType<typeof recallMemory>>;
+type Hit=Result['matches'][number];
+type Step={route:string;query?:string;project?:string;path?:string;matches?:number;error?:string};
+const aliases=[
+ {when:/简历|履历|\bresume\b|\bcv\b/i,words:['简历','resume','cv']},
+ {when:/投资|\binvest(?:ment)?\b/i,words:['投资','invest','investment']},
+];
+const backup=/(?:^|\/)(?:work|backups?|[^/]*备份[^/]*)(?:\/|$)/i;
+const historical=/历史|归档|迁移|旧版|草案|draft/i;
+function containsEntity(question:string,entity:string){
+ const q=normalizeRecallText(question),e=normalizeRecallText(entity);
+ if(e.length<3&&!/[\p{Script=Han}]{2}/u.test(e))return false;
+ if(/[\p{Script=Han}]/u.test(e))return q.includes(e);
+ const variants=[e,e.replace(/\s+/g,'')];
+ return variants.some(v=>new RegExp(`(?<![a-z0-9])${v.replace(/[.*+?^${}()|[\]\\]/g,'\\$&').replace(/ /g,'[\\s_-]+')}(?![a-z0-9])`,'i').test(q));
+}
+function focusFor(project:{project:string;name:string}){
+ return [...new Set([project.project,project.project.replace(/[-_]/g,' '),project.project.replace(/[-_]/g,''),project.name])].filter(s=>s.length>=2&&s.length<=80).slice(0,8);
+}
+
+// Deterministic server-side orchestration, not an LLM planner or a semantic index.
+// Every request has at most 3 recall passes, 2 live reads and 1 Activity lookup.
+export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher:typeof fetch=fetch){
+ const o=retrievalSchema.parse(raw),{strategy,...options}=o;
+ if(strategy==='lexical')return {...await recallMemory(env,options),routing:{strategy:'lexical',intent:'explicit',steps:[],gaps:[]}};
+ const db=env.SEARCH_DB;if(!db)throw Error('Note full-text index is not configured.');
+ const q=o.query,steps:Step[]=[],gaps:string[]=[];
+ const verifications:{path:string;fetched_at:string;etag:string|null;startLine:number;endLine:number}[]=[];
+ const explicitHistory=raw.mode==='timeline'||/为什么|当时|理由|观点.*变化|怎么.*改变|why|used to/i.test(q);
+ const annual=/(?:20\d{2}|今年|去年|年度|这一年|过去一年|近一年).*(?:变化|回顾|成长|总结)|annual|year.*(?:change|review)/i.test(q);
+ const output=/素材|原话|写过|写(?:一篇|文章)|source material|quotes|writing/i.test(q);
+ const status=/下一步|进展|做到哪|还(?:缺|没)|继续|接着|目前|现在|next step|status|resume work/i.test(q);
+ const source=/简历|履历|手册|宪法|投资.*(?:规则|纪律|原则)|\.md\b|\bresume\b|\bhandbook\b/i.test(q);
+ let intent=annual?'retrospective':explicitHistory?'decision-history':output?'output-material':status?'project-continuation':source?'current-source':'discovery';
+ const effective:RecallOptions={...options,...(explicitHistory&&raw.mode===undefined&&!o.as_of?{mode:'timeline' as const}:{}),...((explicitHistory||annual)&&raw.detail===undefined?{detail:'context' as const}:{})};
+ const baseline=await recallMemory(env,effective);steps.push({route:'lexical',query:q,matches:baseline.matches.length});
+ const bundles:Hit[][]=[],live:Hit[]=[];
+ let anyTruncated=baseline.candidate_truncated;
+ let activity:Awaited<ReturnType<typeof getActivityContext>>|undefined;
+ const catalogUntil=[o.to,o.as_of,new Date().toISOString()].filter((s):s is string=>!!s).map(s=>new Date(s).toISOString()).sort()[0];
+ const projects=o.types?.length?{results:[]}:await db.prepare(`SELECT project,json_extract(payload,'$.project_name') AS name,MAX(occurred_at) AS latest FROM shared_activity WHERE vault=? AND occurred_at>=? AND occurred_at<=? GROUP BY project ORDER BY latest DESC LIMIT 201`).bind(env.WEBDAV_ROOT,o.from?new Date(o.from).toISOString():'',catalogUntil).all<{project:string;name:string;latest:string}>();
+ if(projects.results.length>200)gaps.push('Project discovery was capped at the 200 most recent projects.');
+ const named=projects.results.slice(0,200).filter(p=>containsEntity(q,p.project)||containsEntity(q,p.name));
+ const eligible=named.filter(p=>!o.topics?.length||o.topics.includes(p.project));
+ if(named.length>1)gaps.push('Multiple projects were named; no single current project was silently selected.');
+ const follow=async(probe:RecallOptions,route:string)=>{
+  const r=await recallMemory(env,{...effective,...probe,limit:o.limit});
+  bundles.push(r.matches);anyTruncated ||= r.candidate_truncated;steps.push({route,query:probe.query,matches:r.matches.length});return r;
+ };
+ // An explicit focus/type/topic/time scope is never broadened by a route.
+ if(eligible.length===1&&!o.types?.length&&!annual){
+  const project=eligible[0];if(status&&!explicitHistory)intent='project-continuation';
+  await follow({query:q,focus:o.focus||focusFor(project)},'project-entity');
+  if(intent==='project-continuation'&&!o.focus?.length&&!o.from&&!o.to&&!o.as_of&&(o.mode??'current')==='current'){
+   activity=await getActivityContext(env,{project:project.project,days:90,limit:6});
+   steps.push({route:'live-activity',project:project.project,matches:activity.tasks.length});
+   gaps.push('Activity describes submitted task evidence; a completed task is not whole-project completion.');
+  }
+  if(intent==='project-continuation'&&o.focus?.length)gaps.push('Explicit focus was preserved; the unfiltered Activity snapshot was skipped.');
+ }else if(annual&&!o.focus?.length&&!o.topics?.length&&!o.types?.length){
+  await follow({query:'职业 工作 简历 成果'},'retrospective-work');
+  await follow({query:'生活 旅行 创作 选择 决定'},'retrospective-life');
+  gaps.push('Retrospective probes are dimensions to inspect, not proof of full-year coverage. Source modification dates do not establish when an experience occurred.');
+ }else if(explicitHistory&&raw.mode===undefined&&!o.as_of){
+  // Preserve the original question and constraints, compare retained history with current heads.
+  await follow({query:q,mode:'current'},'current-vs-history');
+ }
+ const historicalBoundary=!!o.as_of||!!o.to&&Date.parse(o.to)<Date.now();
+ if(historicalBoundary)gaps.push('Current live source reads were skipped for a historical time boundary; historical source versions are not reconstructed.');
+ if(!o.types?.length&&!annual&&!historicalBoundary){
+  const freshness=await indexStatus(env);
+  if(freshness.root===env.WEBDAV_ROOT){
+   const titleQuery=q.replace(/我以前|我过去|我们|我的|为什么|是什么|什么|怎么|哪些|下一步|当初|当时|找一下|帮我|请|关于|这个项目|这篇文章|现在|以前|记录|做到哪里|做到哪|还缺|还没|出发前|要做/g,' ').replace(/\b(?:status|next steps?|current|why)\b/gi,' ').trim()||q;
+   const terms=queryTerms(titleQuery),extra=aliases.filter(a=>a.when.test(q)).flatMap(a=>a.words);
+   const tokens=candidateTerms({...terms,exact:[...terms.exact,...extra]}).sort((a,b)=>b.weight-a.weight).slice(0,80);
+   const focus=candidateTerms({exact:(o.focus||[]).map(s=>s.normalize('NFKC').toLowerCase()),expanded:[],groups:[],grams:[]});
+   const focusMatch=(column:string)=>`(CASE WHEN json_extract(value,'$.boundary') THEN (' '||lower(${column})||' ') GLOB ('*[^a-z0-9]'||json_extract(value,'$.term')||'[^a-z0-9]*') ELSE instr(lower(${column}),json_extract(value,'$.term'))>0 END)`;
+   const rows=await db.prepare(`SELECT path,modified,indexed_at,bytes,(SELECT COALESCE(SUM(json_extract(value,'$.weight')),0) FROM json_each(?) WHERE instr(lower(notes.path),json_extract(value,'$.term'))>0) AS lexical FROM notes
+    WHERE NOT (path LIKE 'Agent共享/活动记录/%' OR path LIKE 'Agent共享/个人记忆/%' OR path LIKE 'Agent共享/项目/%' OR path='Agent共享/最近动态.md')
+    AND (?='[]' OR EXISTS(SELECT 1 FROM json_each(?) WHERE ${focusMatch('notes.path')} OR ${focusMatch('notes.content')}))
+    AND (?='[]' OR EXISTS(SELECT 1 FROM json_each(?) WHERE instr(lower(notes.path),value)>0 OR instr(lower(notes.content),value)>0))
+    AND COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',modified),indexed_at)>=? AND COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',modified),indexed_at)<=?
+    AND lexical>0 ORDER BY lexical DESC,path LIMIT 33`).bind(JSON.stringify(tokens),JSON.stringify(focus),JSON.stringify(focus),JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),o.from?new Date(o.from).toISOString():'',o.to?new Date(o.to).toISOString():'9999').all<{path:string;modified:string|null;indexed_at:string;lexical:number;bytes:number}>();
+   if(rows.results.length>32)anyTruncated=true;
+   const score=compileRelevance(terms);
+   const candidates=rows.results.slice(0,32).map(r=>{
+    const base=r.path.split('/').at(-1)!.replace(/\.md$/i,'');
+    const exactAlias=extra.some(a=>normalizeRecallText(base)===a);
+    const current=(intent==='current-source'||intent==='project-continuation');
+    return {...r,rank:score('',r.path)+r.lexical+(exactAlias?200:0)-(backup.test(r.path)?1000:0)-(current&&historical.test(r.path)?300:0)};
+   }).sort((a,b)=>b.rank-a.rank||a.path.localeCompare(b.path));
+   steps.push({route:'filename-discovery',query:q,matches:candidates.length});
+   // For unconstrained project continuation only live-read notes naming the resolved entity.
+   const asciiEntities=[...titleQuery.matchAll(/\b[A-Za-z][A-Za-z0-9]*(?:[-_ ][A-Za-z0-9]+){0,3}/g)].map(m=>m[0].trim()).filter(s=>s.length>=3&&! /^(?:next step|current status|resume work|status|why|writing)$/i.test(s));
+   const selected=candidates.filter(r=>!backup.test(r.path)
+    &&(eligible.length!==1||intent!=='project-continuation'||focusFor(eligible[0]).some(e=>containsEntity(r.path,e)))
+    &&(eligible.length||intent!=='project-continuation'||!asciiEntities.length||asciiEntities.some(e=>containsEntity(r.path,e)))).slice(0,2);
+   for(const row of selected){
+    if(row.bytes>256*1024){gaps.push(`Automatic live read skipped for oversized source; indexed evidence retained: ${row.path}`);continue;}
+    try{
+     safeParts(row.path);const read=await readNote(env,row.path,fetcher,{length:2400,maxBytes:256*1024});
+     if(!read.text.trim())continue;
+     const liveText=(row.path+' '+read.text).normalize('NFKC').toLowerCase();
+     const literal=(term:string)=>/^[a-z][a-z0-9]*$/.test(term)?new RegExp(`(?<![a-z0-9])${term}(?![a-z0-9])`).test(liveText):liveText.includes(term);
+     if(o.focus?.length&&!o.focus.some(s=>literal(s.normalize('NFKC').toLowerCase()))){gaps.push(`Live excerpt did not verify the requested focus: ${row.path}`);continue;}
+     if(o.topics?.length&&!o.topics.some(s=>liveText.includes(s))){gaps.push(`Live excerpt did not verify the requested topic: ${row.path}`);continue;}
+     live.push({kind:'note',id:row.path,topic:row.path,type:'note',summary:read.text,score:row.rank,source:read.source,occurred_at:row.modified,recorded_at:null,evidence:'source_note',stance:'unclassified',vault_synced:null,indexed_at:row.indexed_at,conflict:false});
+     steps.push({route:'live-source',path:row.path,matches:1});
+     verifications.push({path:row.path,fetched_at:read.fetchedAt,etag:read.etag,startLine:read.startLine,endLine:read.endLine});
+     if(read.nextOffset!==null)gaps.push(`Only a bounded source excerpt was read: ${row.path}`);
+    }catch{steps.push({route:'live-source',path:row.path,error:'Live source unavailable; indexed evidence retained as unverified.'});gaps.push(`Live verification failed: ${row.path}`);}
+   }
+  }else gaps.push('Note discovery skipped because the index root does not match the permitted vault.');
+ }
+ // Rank fusion is lane-aware: verified current entries lead source questions;
+ // focused project evidence leads project questions; broad discovery is a fallback.
+ const supporting=explicitHistory?[baseline.matches,...bundles]:bundles.some(b=>b.length)?bundles:[baseline.matches];
+ const lanes=intent==='current-source'||intent==='output-material'||(intent==='project-continuation'&&!eligible.length)?[live,...supporting]:[...supporting,live];
+ const fused=new Map<string,Hit>();
+ for(let rank=0;rank<o.limit;rank++)for(const lane of lanes){const hit=lane[rank];if(hit){const key=hit.kind+':'+hit.id;if(!fused.has(key))fused.set(key,live.find(h=>h.id===hit.id)||hit);}}
+ const matches=[...fused.values()].slice(0,o.limit);
+ const compactActivity=activity?{
+  project:eligible[0].project,fetched_at:activity.fetched_at,window_start:activity.window_start,
+  tasks:activity.tasks.slice(0,12).map(t=>({event_id:t.event_id,task_id:t.task_id,status:t.status,evidence:t.evidence,summary:t.summary,details:t.details?.slice(0,1600),next_step:t.next_step,path:t.path,occurred_at:t.occurred_at,vault_synced:t.vault_synced})),
+  recent:activity.activities.map(t=>({event_id:t.event_id,kind:t.kind,status:t.status,evidence:t.evidence,summary:t.summary,next_step:t.next_step,path:t.path,occurred_at:t.occurred_at})),
+  truncated:activity.tasks.length>12||!!activity.next_cursor,pending_vault_sync:activity.pending_vault_sync,last_sync_error:activity.last_sync_error,
+  coverage:activity.coverage}:undefined;
+ if(compactActivity?.truncated)gaps.push('Project context was compacted; read Activity sources or paginate for full task coverage.');
+ if(anyTruncated)gaps.push('At least one discovery/candidate set was capped; missing evidence is not proof of absence.');
+ if(!matches.length)gaps.push('No attributable evidence found on the attempted routes.');
+ if(!eligible.length&&status)gaps.push('No unambiguous project ID matched the question; no project state was inferred.');
+ return {...baseline,query:q,matches,insufficient_evidence:matches.length===0,candidate_truncated:anyTruncated,conflicts:baseline.conflicts||matches.some(h=>h.conflict),
+  ...(compactActivity?{project_context:compactActivity}:{}),source_verifications:verifications,routing:{strategy:'auto',intent,projects:eligible.map(p=>p.project),steps,gaps:[...new Set(gaps)],limits:{recall_passes:3,live_reads:2,activity_lookups:1},planner:'Bounded rule-based routing over the question and source catalog; round-robin fusion across evidence routes, not a semantic model. Explicit filters remain in force.'}};
+}

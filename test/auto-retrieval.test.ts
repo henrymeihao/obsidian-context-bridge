@@ -1,0 +1,117 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {fixture} from './activity-fixture.js';
+import {retrieveContext} from '../src/retrieval.js';
+import {captureMemory,MEMORY_SCOPE} from '../src/memory.js';
+import {appendActivity} from '../src/activity.js';
+
+function setup(){const f=fixture();f.sql.prepare("INSERT INTO index_meta VALUES('root','fixture')").run();return f;}
+function note(f:ReturnType<typeof setup>,path:string,text:string){f.sql.prepare('INSERT INTO notes VALUES(?,?,?,?,?,?,?,?)').run(path,text,text.toLowerCase(),text.length,null,null,'2026-01-01','fixture');}
+const noNetwork=(async()=>{throw Error('Unexpected network');}) as typeof fetch;
+function localReader(f:ReturnType<typeof setup>){return (async(url:any,init?:RequestInit)=>{
+ assert.equal(new URL(url).origin,'https://dav.jianguoyun.com');assert.ok(!init?.method||init.method==='GET');
+ const path=decodeURIComponent(new URL(url).pathname).replace('/dav/fixture/','');
+ const row=f.sql.prepare('SELECT content FROM notes WHERE path=?').get(path) as {content:string}|undefined;
+ return row?new Response(row.content,{headers:{etag:'fixture-live'}}):new Response(null,{status:404});
+}) as typeof fetch;}
+
+test('question alone resolves an unseen project name and fetches actual current task corrections',async()=>{
+ const f=setup();try{
+  const common={project:'quartz-lab',project_name:'Quartz Lab',task_id:'measure',task_name:'Measurement',agent:'fixture',session_ref:'fixture',occurred_at:'2026-01-01T00:00:00Z',sources:['fixture'],evidence:'user_statement' as const};
+  await appendActivity(f.env,{...common,event_id:'quartz_plan_old',kind:'decision',status:'planned',summary:'Quartz Lab next step: run an experiment.'},f.fetcher);
+  await appendActivity(f.env,{...common,event_id:'quartz_corrected',occurred_at:'2026-01-02T00:00:00Z',kind:'correction',status:'completed',summary:'Quartz Lab correction: the experiment was a proposal, not authorized work.',supersedes:'quartz_plan_old'},f.fetcher);
+  note(f,'noise/next-step.md','下一步 next step status');
+  const r=await retrieveContext(f.env,{query:'Quartz Lab 下一步是什么？'},noNetwork);
+  assert.equal(r.routing.intent,'project-continuation');
+  assert.deepEqual('projects' in r.routing?r.routing.projects:[],['quartz-lab']);
+  assert.ok(r.matches.some(h=>h.id==='quartz_corrected'));
+  assert.ok(!r.matches.some(h=>h.id==='quartz_plan_old'));
+  assert.ok('project_context' in r&&r.project_context?.tasks.some(t=>t.event_id==='quartz_corrected'));
+  assert.ok(r.routing.steps.some(s=>s.route==='live-activity'));
+  const constrained=await retrieveContext(f.env,{query:'Quartz Lab 下一步是什么？',focus:['nonexistent-entity']},noNetwork);
+  assert.equal(constrained.matches.length,0);assert.ok(!('project_context' in constrained&&constrained.project_context));
+ }finally{f.sql.close();}
+});
+
+test('why questions retrieve retained reasons and revisions; explicit current and types stay intact',async()=>{
+ const f=setup();try{
+  const common={topic:'work-location',type:'decision' as const,agent:'fixture',session_ref:'fixture',source_refs:['fixture'],evidence:'user_statement' as const,stance:'confirmed' as const,authorization_ref:'fixture'};
+  await captureMemory(f.env,{...common,memory_id:'remote_old',summary:'远程办公决定：优先照顾家人',context:'当时家人需要照顾，通勤成本也高。',occurred_at:'2026-01-01T00:00:00Z',valid_from:'2026-01-01T00:00:00Z'},[MEMORY_SCOPE],f.fetcher);
+  await captureMemory(f.env,{...common,memory_id:'remote_new',summary:'远程办公决定改变：回到办公室',context:'家人情况变化，线下合作变得更重要。',occurred_at:'2026-02-01T00:00:00Z',valid_from:'2026-02-01T00:00:00Z',supersedes:'remote_old'},[MEMORY_SCOPE],f.fetcher);
+  const r=await retrieveContext(f.env,{query:'我为什么改变远程办公的决定？',types:['decision']},noNetwork);
+  assert.equal(r.mode,'timeline');assert.equal(r.detail,'context');
+  assert.deepEqual(new Set(r.matches.map(h=>h.id)),new Set(['remote_old','remote_new']));
+  assert.ok(r.matches.every(h=>h.context));
+  const past=await retrieveContext(f.env,{query:'我为什么改变远程办公的决定？',types:['decision'],as_of:'2026-01-15T00:00:00Z'},noNetwork);
+  assert.deepEqual(past.matches.map(h=>h.id),['remote_old']);
+  const current=await retrieveContext(f.env,{query:'我为什么改变远程办公的决定？',mode:'current',types:['decision']},noNetwork);
+  assert.deepEqual(current.matches.map(h=>h.id),['remote_new']);
+  assert.ok(!current.routing.steps.some(s=>s.route==='live-source'));
+ }finally{f.sql.close();}
+});
+
+test('current source route discovers and reads the current handbook ahead of historical drafts',async()=>{
+ const f=setup();try{
+  note(f,'INVEST.md','当前投资纪律。仍为待确认草案，不是确认决定。');
+  note(f,'历史/投资规则草案.md','投资规则投资纪律，旧版。');
+  const r=await retrieveContext(f.env,{query:'我的投资纪律是什么？'},localReader(f));
+  assert.equal(r.routing.intent,'current-source');
+  assert.equal(r.matches[0]?.id,'INVEST.md');
+  assert.ok(r.matches[0].summary.includes('待确认草案'));
+  assert.ok('source_verifications' in r&&r.source_verifications.length>0);
+ }finally{f.sql.close();}
+});
+
+test('annual route decomposes automatically and exposes incomplete-year coverage',async()=>{
+ const f=setup();try{
+  note(f,'职业/简历.md','职业工作成果，完成一项性能优化。');
+  note(f,'生活/旅行.md','生活旅行选择，第一次独立出游。');
+  note(f,'noise/2026.md','2026 什么变化');
+  const r=await retrieveContext(f.env,{query:'2026 这一年我有哪些变化？'},noNetwork);
+  assert.equal(r.routing.intent,'retrospective');
+  assert.ok(r.matches.some(h=>h.id==='职业/简历.md'));
+  assert.ok(r.matches.some(h=>h.id==='生活/旅行.md'));
+  assert.ok(r.routing.steps.some(s=>s.route==='retrospective-work'));
+  assert.ok(r.routing.gaps.some(s=>s.includes('full-year')));
+  assert.ok(r.routing.steps.filter(s=>s.query).length<=3);
+ }finally{f.sql.close();}
+});
+
+test('focus boundaries, historical as_of, root mismatch and failed live reads cannot broaden scope',async()=>{
+ const f=setup();try{
+  note(f,'chair/status.md','chair status');note(f,'AI/status.md','AI status');
+  const focused=await retrieveContext(f.env,{query:'status',focus:['AI']},localReader(f));
+  assert.deepEqual(focused.matches.map(h=>h.id),['AI/status.md']);
+  const past=await retrieveContext(f.env,{query:'AI status',as_of:'2026-01-01T00:00:00Z'},noNetwork);
+  assert.ok(!past.routing.steps.some(s=>s.route==='live-source'));
+  const failed=await retrieveContext(f.env,{query:'AI status'},noNetwork);
+  assert.ok(failed.matches.length);assert.ok(failed.routing.gaps.some(s=>s.includes('failed')));
+  f.sql.prepare("UPDATE index_meta SET value='different-root' WHERE key='root'").run();
+  const wrong=await retrieveContext(f.env,{query:'AI status'},noNetwork);
+  assert.equal(wrong.matches.length,0);
+ }finally{f.sql.close();}
+});
+
+test('explicit lexical strategy bypasses orchestration; ambiguous projects are not silently selected',async()=>{
+ const f=setup();try{
+  note(f,'notes/ceramics.md','ceramics');
+  const lexical=await retrieveContext(f.env,{query:'ceramics',strategy:'lexical'},noNetwork);
+  assert.equal(lexical.routing.strategy,'lexical');assert.equal(lexical.routing.steps.length,0);
+  for(const project of ['quartz-lab','amber-lab'])await appendActivity(f.env,{project,project_name:project,task_id:'measure',task_name:'measurement',agent:'fixture',session_ref:'fixture',occurred_at:'2026-01-01T00:00:00Z',sources:['fixture'],evidence:'user_statement',event_id:project+'-event',kind:'progress',status:'in_progress',summary:'Measurement next step'},f.fetcher);
+  const r=await retrieveContext(f.env,{query:'quartz-lab 和 amber-lab 下一步怎么做？'},noNetwork);
+  assert.ok(r.routing.gaps.some(s=>s.includes('Multiple projects')));
+  assert.ok(!('project_context' in r&&r.project_context));
+ }finally{f.sql.close();}
+});
+
+test('automatic byte budget retains indexed evidence when a source is oversized or grows during verification',async()=>{
+ const f=setup();try{
+  note(f,'notes/ceramics.md','ceramics evidence');
+  f.sql.prepare('UPDATE notes SET bytes=?').run(300000);
+  const skipped=await retrieveContext(f.env,{query:'ceramics'},noNetwork);
+  assert.ok(skipped.matches.length);assert.ok(skipped.routing.gaps.some(s=>s.includes('oversized')));
+  f.sql.prepare('UPDATE notes SET bytes=30').run();
+  const grew=await retrieveContext(f.env,{query:'ceramics'},(async()=>new Response('x'.repeat(300000))) as typeof fetch);
+  assert.ok(grew.matches.length);assert.ok(grew.routing.gaps.some(s=>s.includes('verification failed')));
+ }finally{f.sql.close();}
+});
