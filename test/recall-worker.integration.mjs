@@ -33,6 +33,9 @@ test('workerd/D1 executes bilingual candidate SQL and reads verified memory with
    assert.equal('context' in r.matches[0],false);
   }
   const expanded=await invoke({recall:{query:'connectivity',detail:'context'}});
+  const focused=await invoke({recall:{query:'connectivity',focus:['client-verification']}});
+  assert.equal(focused.matches[0]?.id,'fixture_worker_connect');
+  assert.equal((await invoke({recall:{query:'connectivity',focus:['unknown-entity']}})).matches.length,0);
   const hit=expanded.matches[0];assert.equal(hit.context,context);
   const rendered=[...files.values()].find(text=>text.includes('# client-verification\n'));
   assert.ok(rendered);assert.equal(rendered.split('\n').slice(hit.context_source.startLine-1,hit.context_source.endLine).join('\n'),context);
@@ -50,12 +53,18 @@ test('workerd/D1 handles long-tail excerpts and bounded natural-query candidates
   await db.prepare("INSERT INTO index_meta VALUES('root','fixture')").run();
   const insert=(path,text)=>db.prepare('INSERT INTO notes VALUES(?,?,?,?,?,?,?,?)').bind(path,text,text.toLowerCase(),text.length,null,null,'2026-01-01','fixture');
   for(let i=0;i<220;i+=20)await db.batch(Array.from({length:20},(_,j)=>insert(`diary/${i+j}.md`,'AI时代的旅行和学习记录\n'.repeat(500))));
-  await db.batch([insert('travel/202504琥珀岛.md','琥珀岛旅行记录'),insert('knowledge/late.md','neutral\r\n'.repeat(15000)+'quartzneedle evidence\r\n'),insert('knowledge/phase3.md','Phase 3 MCP connectivity test only.')]);
-  for(const [query,path] of [['找一下我2025年琥珀岛旅行的记录','travel/202504琥珀岛.md'],['quartzneedle','knowledge/late.md'],['第三阶段客户端联通性测试记忆','knowledge/phase3.md'],['Phase 3 MCP connectivity test','knowledge/phase3.md'],['第三阶段 MCP connectivity 验证','knowledge/phase3.md']]){
+  await db.batch([insert('travel/202504琥珀岛.md','琥珀岛旅行记录'),insert('knowledge/late.md','neutral\r\n'.repeat(15000)+'quartzneedle evidence\r\n'),insert('knowledge/phase3.md','Phase 3 MCP connectivity test only.'),insert('knowledge/titleonly.md','\r\n \r\nfirst source line')]);
+  for(const [query,path] of [['找一下我2025年琥珀岛旅行的记录','travel/202504琥珀岛.md'],['quartzneedle','knowledge/late.md'],['第三阶段客户端联通性测试记忆','knowledge/phase3.md'],['Phase 3 MCP connectivity test','knowledge/phase3.md'],['第三阶段 MCP connectivity 验证','knowledge/phase3.md'],['titleonly','knowledge/titleonly.md']]){
    const response=await mf.dispatchFetch('https://fixture.invalid/',{method:'POST',body:JSON.stringify({query,limit:5})});assert.equal(response.status,200);
    const {result,phases}=await response.json();const hit=result.matches.find(h=>h.id===path);assert.ok(hit,query);
    assert.ok(phases.find(p=>p.stage==='notes_sql').count<=65);assert.ok(phases.length<=10);assert.ok(result.matches.every(h=>h.summary.length<=1000));
    if(query==='quartzneedle'){assert.equal(hit.source.startLine,15001);assert.equal(hit.summary,'quartzneedle evidence');}
+   if(query==='titleonly'){assert.equal(hit.source.startLine,3);assert.equal(hit.summary,'first source line');}
   }
+  const focusedResponse=await mf.dispatchFetch('https://fixture.invalid/',{method:'POST',body:JSON.stringify({query:'旅行记录',focus:['琥珀岛'],limit:5})});
+  assert.equal(focusedResponse.status,200);
+  const focused=await focusedResponse.json();
+  assert.deepEqual(focused.result.matches.map(h=>h.id),['travel/202504琥珀岛.md']);
+  assert.equal(focused.result.candidate_truncated,false);
  }finally{await mf.dispose();}
 });

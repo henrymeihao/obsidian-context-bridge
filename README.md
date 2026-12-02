@@ -26,6 +26,8 @@
 
 ## 跨 Agent 接续示例
 
+按决策、项目接续、创作素材三个场景使用记录，以及可选主题约束 `focus`、本地证据评估和验收边界，见[场景化召回与消费](docs/consumption-quality.md)。
+
 1. Codex 完成一项实际工作，用 `append_activity` 保存项目、任务、结果、依据与下一步。
 2. ChatGPT 新会话用 `get_activity_context(project="demo-project")` 读取最新记录，必要时回读原 Markdown。
 3. ChatGPT 将讨论建议按 `assistant_proposal / planned` 记录，不能把它写成用户决定或已完成工作。
@@ -42,7 +44,7 @@ npm run check
 npm test
 ```
 
-36 项测试使用虚构数据和模拟网络，不读取个人笔记、不连接生产服务。其中集成测试从空 OAuth 存储开始，验证注册、PKCE、MCP 读取、饮食与活动写入权限隔离和幂等。另覆盖活动重试、更正、分页、并发与增量迁移。它们在 Node 模拟环境运行，不代替真实浏览器、Workers runtime 或客户端连接验收；模拟环境不会启用 Workers 专属 CIMD。`node:sqlite` 的实验性提示不代表测试失败。
+99 项测试使用虚构数据和模拟网络，不读取个人笔记、不连接生产服务。除 OAuth、MCP 读取、饮食与活动写入权限隔离、幂等、活动重试/更正/分页/并发及增量迁移外，还覆盖自动检索路由、项目实体解析、历史决策、年度维度检索、当前来源发现、实时来源校验、显式过滤边界和读取预算。它们在 Node / Workers 模拟环境运行，不代替真实浏览器、生产 Workers 或客户端连接验收；模拟环境不会启用 Workers 专属 CIMD。`node:sqlite` 的实验性提示不代表测试失败。
 
 ## 数据范围与限制
 

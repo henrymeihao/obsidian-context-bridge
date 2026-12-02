@@ -77,10 +77,13 @@ async function boundedText(response: Response, maxBytes: number): Promise<string
   return new TextDecoder().decode(content);
 }
 
-export async function readNote(env: ReadEnv, path: string, fetcher: typeof fetch = fetch, options: { offset?: number; length?: number; startLine?: number; endLine?: number } = {}) {
+export async function readNote(env: ReadEnv, path: string, fetcher: typeof fetch = fetch, options: { offset?: number; length?: number; startLine?: number; endLine?: number; maxBytes?:number } = {}) {
   const url = noteUrl(env, path);
+  const permittedBytes=env.ACCESS_MODE==='vault'?16*1024*1024:128*1024;
+  const maxBytes=options.maxBytes??permittedBytes;
+  if(!Number.isInteger(maxBytes)||maxBytes<1||maxBytes>permittedBytes)throw new Error('Note byte budget is invalid.');
   const response = await request(env, url, { method: 'GET' }, fetcher);
-  const fullText = (await boundedText(response, env.ACCESS_MODE === 'vault' ? 16 * 1024 * 1024 : 128 * 1024)).replace(/\r\n?/g, '\n');
+  const fullText = (await boundedText(response, maxBytes)).replace(/\r\n?/g, '\n');
   let offset = options.offset ?? 0;
   const length = options.length ?? 20000;
   if (!Number.isInteger(offset) || offset < 0 || !Number.isInteger(length) || length < 1 || length > 30000) throw new Error('Note paging parameters are invalid.');
