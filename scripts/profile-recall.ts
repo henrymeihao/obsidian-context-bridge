@@ -38,7 +38,8 @@ try{
   const expansionStart=performance.now(),tokens=candidateTerms(queryTerms(c.query));const expansionWallMs=performance.now()-expansionStart;
   const start=performance.now(),cpu=process.cpuUsage(),heap=process.memoryUsage().heapUsed;
   const phases:any[]=[];let phaseCPU=process.cpuUsage();
-  const result=await recall({SEARCH_DB:adapter,ACCESS_MODE:'vault',WEBDAV_ROOT:root,ALLOWED_NOTES:''} as any,{query:c.query,limit:5},(event:any)=>{const now=process.cpuUsage();phases.push({...event,nodeCPUUs:cpuUs({user:now.user-phaseCPU.user,system:now.system-phaseCPU.system})});phaseCPU=now;});
+  const observe=(event:any)=>{const now=process.cpuUsage();phases.push({...event,nodeCPUUs:cpuUs({user:now.user-phaseCPU.user,system:now.system-phaseCPU.system})});phaseCPU=now;};
+  const result=await recall({SEARCH_DB:adapter,ACCESS_MODE:'vault',WEBDAV_ROOT:root,ALLOWED_NOTES:''} as any,{query:c.query,limit:5},version==='current'?{observe}:observe);
   const totalCPUUs=cpuUs(process.cpuUsage(cpu)),wallMs=performance.now()-start;
   const sourceExists=!!sql.prepare('SELECT 1 FROM notes WHERE path=?').get(expected);
   const rank=result.matches.findIndex((h:any)=>h.source.path===expected)+1;

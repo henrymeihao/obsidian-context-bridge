@@ -189,3 +189,31 @@ test('a named travel project does not displace captured preferences with task ev
   }
  }finally{f.sql.close();}
 });
+
+test('owner judgment retains captured memory when generic research dominates the lexical top five',async()=>{
+ const f=setup();try{
+  await captureMemory(f.env,{memory_id:'review_policy',topic:'review-policy',type:'working_state',summary:'代码审查保留人工参与，按风险分层。',agent:'fixture',session_ref:'fixture',source_refs:['fixture'],evidence:'user_statement',stance:'confirmed',authorization_ref:'fixture',occurred_at:'2026-01-01T00:00:00Z',valid_from:'2026-01-01T00:00:00Z'},[MEMORY_SCOPE],f.fetcher);
+  for(let i=0;i<4;i++)await captureMemory(f.env,{memory_id:`general_view_${i}`,topic:`ai-judgment-${i}`,type:'exploration',summary:'AI judgment: generic opinions about AI judgment and human choices.',agent:'fixture',session_ref:'fixture',source_refs:['fixture'],evidence:'user_statement',stance:'confirmed',authorization_ref:'fixture',occurred_at:'2026-01-01T00:00:00Z',valid_from:'2026-01-01T00:00:00Z'},[MEMORY_SCOPE],f.fetcher);
+  for(let i=0;i<30;i++)note(f,`research/代码审查人工参与判断-${i}.md`,'代码审查、人工参与和判断的通用研究，不是用户的立场。');
+  const r=await retrieveContext(f.env,{query:'我对代码审查保留人工参与有什么判断？',limit:5},localReader(f));
+  assert.equal(r.matches[0]?.id,'review_policy');assert.ok(r.matches.length<=5);
+ }finally{f.sql.close();}
+});
+
+test('project history keeps submitted decisions ahead of generic technical notes',async()=>{
+ const f=setup();try{
+  await appendActivity(f.env,{project:'quartz-lab',project_name:'Quartz Lab',task_id:'release',task_name:'Release decision',agent:'fixture',session_ref:'fixture',occurred_at:'2026-01-01T00:00:00Z',sources:['fixture'],evidence:'user_statement',event_id:'quartz_release',kind:'decision',status:'planned',summary:'Quartz Lab 当时推迟部署，因为安全验收尚未完成。'},f.fetcher);
+  for(let i=0;i<30;i++)note(f,`research/Quartz-Lab-当时推迟部署-${i}.md`,'Quartz Lab 当时推迟部署的通用技术分析，不是项目的决策记录。');
+  const r=await retrieveContext(f.env,{query:'Quartz Lab 当时为什么推迟部署？',limit:5},localReader(f));
+  assert.equal(r.matches[0]?.id,'quartz_release');assert.ok(r.matches.length<=5);
+ }finally{f.sql.close();}
+});
+
+test('annual dimension probes cannot discard evidence from the original question',async()=>{
+ const f=setup();try{
+  await captureMemory(f.env,{memory_id:'recording_change',topic:'recording-method',type:'exploration',summary:'个人记录方式发生变化：从零散片段转向连续上下文。',agent:'fixture',session_ref:'fixture',source_refs:['fixture'],evidence:'user_statement',stance:'confirmed',authorization_ref:'fixture',occurred_at:'2026-01-01T00:00:00Z',valid_from:'2026-01-01T00:00:00Z'},[MEMORY_SCOPE],f.fetcher);
+  note(f,'职业/简历.md','职业工作简历成果。');note(f,'生活/旅行.md','生活旅行创作选择决定。');note(f,'noise/2026.md','2026 年变化。');
+  const r=await retrieveContext(f.env,{query:'2026 年我的个人记录方式发生了什么变化？'},localReader(f));
+  assert.ok(r.matches.some(h=>h.id==='recording_change'));assert.ok(r.routing.steps.filter(s=>s.query).length<=3);
+ }finally{f.sql.close();}
+});

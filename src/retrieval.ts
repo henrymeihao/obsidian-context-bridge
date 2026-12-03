@@ -1,5 +1,5 @@
 import {z} from 'zod';
-import {recallMemory,recallSchema,type RecallOptions} from './recall.js';
+import {recallMemory,recallSchema,type RecallOptions,type RecallExecution} from './recall.js';
 import {getActivityContext} from './activity.js';
 import {readNote,safeParts} from './read.js';
 import {indexStatus,type SearchEnv} from './search.js';
@@ -45,7 +45,9 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  const source=/简历|履历|手册|宪法|投资.*(?:规则|纪律|原则)|量化.*(?:成果|结果|指标)|(?:成果|结果|指标).*量化|性能.*(?:成果|结果|指标)|(?:成果|结果|指标).*性能|kooko|\.md\b|\bresume\b|\bhandbook\b/i.test(q);
  const intent=annual?'retrospective':explicitHistory?'decision-history':output?'output-material':source?'current-source':preference?'preference-recall':status?'project-continuation':'discovery';
  const effective:RecallOptions={...options,...(explicitHistory&&raw.mode===undefined&&!o.as_of?{mode:'timeline' as const}:{}),...((explicitHistory||annual)&&raw.detail===undefined?{detail:'context' as const}:{})};
- const baseline=await recallMemory(env,effective);steps.push({route:'lexical',query:q,matches:baseline.matches.length});
+ // Select evidence lanes from a bounded pool, then apply the caller's final limit.
+ const candidateExecution:RecallExecution={retainCandidates:true};
+ const baseline=await recallMemory(env,effective,candidateExecution);steps.push({route:'lexical',query:q,matches:baseline.matches.length});
  const bundles:Hit[][]=[],live:Hit[]=[];
  let anyTruncated=baseline.candidate_truncated;
  let activity:Awaited<ReturnType<typeof getActivityContext>>|undefined;
@@ -56,7 +58,7 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  const eligible=named.filter(p=>!o.topics?.length||o.topics.includes(p.project));
  if(named.length>1)gaps.push('Multiple projects were named; no single current project was silently selected.');
  const follow=async(probe:RecallOptions,route:string)=>{
-  const r=await recallMemory(env,{...effective,...probe,limit:o.limit});
+  const r=await recallMemory(env,{...effective,...probe,limit:o.limit},candidateExecution);
   bundles.push(r.matches);anyTruncated ||= r.candidate_truncated;steps.push({route,query:probe.query,matches:r.matches.length});return r;
  };
  // An explicit focus/type/topic/time scope is never broadened by a route.
@@ -131,8 +133,18 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  }
  // Rank fusion is lane-aware: verified current entries lead source questions;
  // focused project evidence leads project questions; broad discovery is a fallback.
- const supporting=explicitHistory?[baseline.matches,...bundles]:bundles.some(b=>b.length)?bundles:[baseline.matches];
- const lanes=intent==='current-source'||intent==='output-material'||(intent==='project-continuation'&&!eligible.length)?[live,...supporting]:[...supporting,live];
+ const supporting=explicitHistory||annual?[baseline.matches,...bundles]:bundles.some(b=>b.length)?bundles:[baseline.matches];
+ const ownerJudgment=/我.*(?:判断|观点|看法|认为|重视|强调|取舍)|我的.*(?:原则|观点|立场)|为什么我|为何我/i.test(q);
+ const preferredKind=intent==='retrospective'||intent==='decision-history'&&ownerJudgment?'memory':intent==='decision-history'&&eligible.length===1?'activity':null;
+ const preferred:Hit[]=[],preferredIds=new Set<string>();
+ for(const hit of supporting.flat())if(hit.kind===preferredKind&&['user_statement','observed_action'].includes(hit.evidence)&&!preferredIds.has(hit.id)){
+  preferredIds.add(hit.id);preferred.push(hit);
+ }
+ const preferredText=preferred.map(h=>normalizeRecallText(h.summary+' '+(h.context||'')+' '+h.topic));
+ const evidenceGrams=queryTerms(q).grams.map(term=>({term,weight:100/(1+preferredText.filter(text=>text.includes(term)).length)}));
+ const preferredLane=preferred.map((hit,index)=>({hit,rank:evidenceGrams.reduce((sum,g)=>sum+(preferredText[index].includes(g.term)?g.weight:0),0)}))
+  .sort((a,b)=>b.rank-a.rank||b.hit.score-a.hit.score||a.hit.id.localeCompare(b.hit.id)).map(v=>v.hit);
+ const lanes=intent==='current-source'||intent==='output-material'||(intent==='project-continuation'&&!eligible.length)?[live,...supporting]:[...(preferredLane.length?[preferredLane]:[]),...supporting,live];
  const fused=new Map<string,Hit>();
  for(let rank=0;rank<o.limit;rank++)for(const lane of lanes){const hit=lane[rank];if(hit){const key=hit.kind+':'+hit.id;if(!fused.has(key))fused.set(key,live.find(h=>h.id===hit.id)||hit);}}
  const matches=[...fused.values()].slice(0,o.limit);
