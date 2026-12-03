@@ -6,6 +6,7 @@
     "check": "tsc --noEmit",
     "check:eval": "tsc --noEmit -p tsconfig.eval.json",
     "eval:recall": "tsx scripts/evaluate-consumption.ts",
+    "test:recall-index": "tsx --test scripts/recall-index/*.test.mjs",
     "test": "tsx --test test/*.test.ts test/*.integration.mjs",
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
