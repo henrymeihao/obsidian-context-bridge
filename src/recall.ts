@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { memoryDB, memoryTypes, publicMemory, renderMemory, type MemoryRow } from './memory.js';
 import { activityPath, renderEvent } from './activity.js';
 import { indexStatus, sourceReference, type SearchEnv } from './search.js';
+import {ReadFailure,type ReadStage} from './read-diagnostics.js';
 
 export const recallSchema=z.object({query:z.string().trim().min(1).max(500),focus:z.array(z.string().trim().min(2).max(80)).min(1).max(8).optional().describe('Optional literal topic/entity alternatives. At least one must occur in source text or title before candidate limiting. Preserve user entities; not a semantic rewrite. Omit for broad discovery; no matches means unknown coverage.'),topics:z.array(z.string().regex(/^[a-z0-9][a-z0-9_-]{1,79}$/)).max(12).optional(),types:z.array(memoryTypes).max(6).optional(),
   from:z.string().datetime({offset:true}).optional(),to:z.string().datetime({offset:true}).optional(),
@@ -15,6 +16,8 @@ export const recallLimits={candidatesPerStore:64,noteCandidates:64,sqlTokens:128
 export type RecallDiagnostic={stage:string;wallMs:number;count:number};
 export type RecallExecution={observe?:(event:RecallDiagnostic)=>void;retainCandidates?:true};
 export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:RecallExecution={}) {
+  let stage:ReadStage='recall_prepare';
+  try{
   const observe=execution.observe;
   let checkpoint=observe?performance.now():0;
   const mark=(stage:string,count:number)=>{if(observe){const now=performance.now();observe({stage,wallMs:now-checkpoint,count});checkpoint=now;}};
@@ -35,20 +38,24 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
   const from=o.from?new Date(o.from).toISOString():'',to=o.to?new Date(o.to).toISOString():'9999';
   const current=o.mode==='current';
   const memoryCurrent=`json_extract(m.payload,'$.valid_from')<=? AND (json_extract(m.payload,'$.valid_until') IS NULL OR json_extract(m.payload,'$.valid_until')>?) AND NOT EXISTS (SELECT 1 FROM personal_memory c WHERE c.vault=m.vault AND c.supersedes=m.memory_id AND json_extract(c.payload,'$.valid_from')<=?)`;
+  stage='memory_sql';
   const memory=await db.prepare(`SELECT m.*,${lexical("json_extract(m.payload,'$.summary')||' '||json_extract(m.payload,'$.context')",'m.topic',"json_extract(m.payload,'$.summary')")} AS lexical FROM personal_memory m WHERE m.vault=? AND ${time('m.occurred_at')}
     AND (?='[]' OR m.topic IN (SELECT value FROM json_each(?))) AND (?='[]' OR m.type IN (SELECT value FROM json_each(?))) ${current?'AND '+memoryCurrent:''}
     ${focus("json_extract(m.payload,'$.summary')||' '||json_extract(m.payload,'$.context')",'m.topic')} AND lexical>0 ORDER BY lexical DESC,m.memory_id LIMIT ${cap}`).bind(JSON.stringify(tokens),env.WEBDAV_ROOT,from,to,JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),JSON.stringify(o.types||[]),JSON.stringify(o.types||[]),...(current?[at,at,at]:[]),...focusParams).all<MemoryRow>();
   mark('memory_sql',memory.results.length);
+  stage='activity_sql';
   const activity= o.types?.length ? {results:[]} : await db.prepare(`SELECT a.*,${lexical("json_extract(a.payload,'$.summary')||' '||json_extract(a.payload,'$.details')","a.project||' '||json_extract(a.payload,'$.task_name')||' '||json_extract(a.payload,'$.project_name')","json_extract(a.payload,'$.summary')")} AS lexical FROM shared_activity a WHERE a.vault=? AND ${time('a.occurred_at')}
     AND (?='[]' OR a.project IN (SELECT value FROM json_each(?))) ${current?`AND a.occurred_at<=? AND NOT EXISTS (SELECT 1 FROM shared_activity c WHERE c.vault=a.vault AND json_extract(c.payload,'$.supersedes')=a.event_id AND c.occurred_at<=?) AND NOT EXISTS (SELECT 1 FROM shared_activity n WHERE n.vault=a.vault AND n.project=a.project AND n.task_id=a.task_id AND n.occurred_at<=? AND json_extract(n.payload,'$.evidence') IN ('user_statement','observed_action') AND (n.occurred_at>a.occurred_at OR (n.occurred_at=a.occurred_at AND n.event_id>a.event_id)))`:''}
     ${focus("json_extract(a.payload,'$.summary')||' '||json_extract(a.payload,'$.details')","a.project||' '||json_extract(a.payload,'$.task_name')||' '||json_extract(a.payload,'$.project_name')")} AND lexical>0 ORDER BY lexical DESC,a.event_id LIMIT ${cap}`).bind(JSON.stringify(tokens),env.WEBDAV_ROOT,from,to,JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),...(current?[at,at,at]:[]),...focusParams).all<{payload:string;event_id:string;occurred_at:string;recorded_at:string;vault_synced:number;project:string;task_id:string}>();
   mark('activity_sql',activity.results.length);
+  stage='freshness_sql';
   const freshness=await indexStatus(env),root=freshness.root;
   mark('freshness_sql',2);
   // D1 scans indexed text; Worker receives only bounded previews and matched terms.
   // Materialize once: SQLite otherwise repeats the correlated lexical expression in WHERE/ORDER BY.
   // json_each also has a "path" column: always qualify the note path in correlated subqueries.
   const noteMatch=match("CASE WHEN notes.lower_content='' THEN lower(notes.content) ELSE notes.lower_content END",true)+' OR '+match('notes.path');
+  stage='notes_sql';
   const notes = root!==env.WEBDAV_ROOT || o.types?.length ? {results:[]} : await db.prepare(`WITH candidates AS MATERIALIZED (
     SELECT path,modified,indexed_at,substr(content,1,${previewChars}) ${previewChars?`|| ' ' || CASE WHEN instr(lower_content,'phase')>0 THEN substr(content,instr(lower_content,'phase'),20) ELSE '' END || ' ' || CASE WHEN instr(lower_content,'stage')>0 THEN substr(content,instr(lower_content,'stage'),20) ELSE '' END`:''} AS preview,
     (SELECT json_object('score',COALESCE(SUM((CASE WHEN ${match('notes.path')} THEN 16 ELSE 1 END)*json_extract(value,'$.weight')),0),
@@ -62,8 +69,10 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
   mark('notes_sql',notes.results.length);
   type Hit={kind:string;id:string;topic:string;type:string;summary:string;score:number;source:ReturnType<typeof sourceReference>;occurred_at:string|null;recorded_at:string|null;evidence:string;stance:string;vault_synced:boolean|null;indexed_at:string|null;conflict:boolean;revision?:number;source_refs?:string[];context?:string;context_source?:ReturnType<typeof sourceReference>};
   const hits:Hit[]=[],rankingText:string[]=[];
+  stage='heads_sql';
   const heads=memory.results.length?await db.prepare(`SELECT m.topic,m.type,COUNT(*) AS n FROM personal_memory m WHERE m.vault=? AND ${memoryCurrent} GROUP BY m.topic,m.type`).bind(env.WEBDAV_ROOT,at,at,at).all<{topic:string;type:string;n:number}>():{results:[]};
   mark('heads_sql',heads.results.length);
+  stage='score_candidates';
   for(const r of memory.results.slice(0,candidateLimit)){
     const v=publicMemory(r),base=scoreText(v.summary+' '+v.context,v.topic);if(!base)continue;
     const score=base+scoreText(v.summary,v.topic);
@@ -107,6 +116,7 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
   const selected=execution.retainCandidates?unique:unique.slice(0,o.limit),paths=selected.filter(h=>h.kind==='note').map(h=>h.id);
   let sourceChanged=false;
   if(paths.length){
+    stage='excerpt_sql';
     const versions=selected.filter(h=>h.kind==='note').map(h=>({path:h.id,indexed_at:h.indexed_at}));
     const excerpts=await db.prepare(`WITH normalized AS MATERIALIZED (
       SELECT notes.path,replace(replace(notes.content,char(13)||char(10),char(10)),char(13),char(10)) AS text
@@ -127,12 +137,15 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
     for(let i=selected.length-1;i>=0;i--)if(selected[i].kind==='note'&&!read.has(selected[i].id)){selected.splice(i,1);sourceChanged=true;}
   }
   mark('excerpt_sql',paths.length);
+  stage='view_conflicts_sql';
   const viewConflicts=await db.prepare("SELECT topic,sync_error FROM memory_views WHERE vault=? AND sync_error IS NOT NULL AND (?='[]' OR topic IN (SELECT value FROM json_each(?))) LIMIT 20").bind(env.WEBDAV_ROOT,JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[])).all();
   mark('view_conflicts_sql',viewConflicts.results.length);
+  stage='response_assembly';
   const stale=!freshness.lastFullScanAt||Date.now()-Date.parse(freshness.lastFullScanAt)>15*60000||!freshness.sync?.complete;
   return {query:o.query,...(o.focus?{focus:o.focus}:{}),mode:o.mode,detail:o.detail,as_of:at,matches:selected,insufficient_evidence:selected.length===0,
     conflicts:unique.some(h=>h.conflict),view_conflicts:viewConflicts.results,candidate_truncated:sourceChanged||allTokens.length>tokens.length||[memory,activity,notes].some(s=>s.results.length===cap),
     freshness:{notes: freshness,notes_stale:stale,notes_root_matches:root===env.WEBDAV_ROOT,memory_activity:'Live D1 submitted records; independent of note index. Pending vault files are not live citations.'},
     coverage:'Only submitted memories/activities and indexed permitted Markdown. Unseen chats are not collected. No match is insufficient evidence, not proof of no history. Types filters select personal-memory types; topics filter stable Memory topics, Activity projects and note text/path. Notes are unclassified evidence, never automatically current facts.',
     instruction:'Attribute proposals/inferences. Conflicting heads require clarification, not silent selection. Verify indexed or edited sources with read_context; pending vault files may not exist. Timeline preserves superseded evidence. Lexical matching has limited paraphrase coverage.'};
+  }catch(error){throw error instanceof ReadFailure?error:new ReadFailure(stage,error);}
 }
