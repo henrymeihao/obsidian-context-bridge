@@ -146,7 +146,7 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  const preferredText=preferred.map(h=>normalizeRecallText(h.summary+' '+(h.context||'')+' '+h.topic));
  const evidenceGrams=queryTerms(q).grams.map(term=>({term,weight:100/(1+preferredText.filter(text=>text.includes(term)).length)}));
  const preferredLane=preferred.map((hit,index)=>({hit,rank:evidenceGrams.reduce((sum,g)=>sum+(preferredText[index].includes(g.term)?g.weight:0),0)}))
-  .sort((a,b)=>((ownerChoice||eventEvidence)?0:b.rank-a.rank)||b.hit.score-a.hit.score||a.hit.id.localeCompare(b.hit.id)).map(v=>v.hit);
+  .sort((a,b)=>(ownerChoice?0:b.rank-a.rank)||b.hit.score-a.hit.score||a.hit.id.localeCompare(b.hit.id)).map(v=>v.hit);
  const lanes=intent==='current-source'||intent==='output-material'||(intent==='project-continuation'&&!eligible.length)?[live,...supporting]:[...(preferredLane.length?[preferredLane]:[]),...supporting,live];
  const fused=new Map<string,Hit>();
  // Event evidence fills the requested event set before generic notes use remaining slots.
