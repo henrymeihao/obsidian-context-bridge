@@ -9,7 +9,7 @@ export const recallSchema=z.object({query:z.string().trim().min(1).max(500),focu
   .refine(v=>!v.from||!v.to||Date.parse(v.from)<=Date.parse(v.to),'Invalid time range');
 export type RecallOptions=z.input<typeof recallSchema>;
 export {queryTerms,relevance} from './recall-query.js';
-import {queryTerms,compileRelevance,candidateTerms,normalizeRecallText} from './recall-query.js';
+import {queryTerms,compileRelevance,candidateTerms,normalizeRecallText,evidenceRarity} from './recall-query.js';
 export const recallLimits={candidatesPerStore:64,noteCandidates:64,sqlTokens:128,candidateTokenBudget:2048,notePreviewChars:512,excerptChars:1000} as const;
 // Opt-in local instrumentation only. No queries, paths, content, credentials or automatic logs.
 export type RecallDiagnostic={stage:string;wallMs:number;count:number};
@@ -61,7 +61,7 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
     FROM candidates WHERE lexical>0 ORDER BY lexical DESC,path LIMIT ${cap}`).bind(JSON.stringify(tokens),from,to,JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),...focusParams).all<{path:string;preview:string;matched:string;modified:string|null;indexed_at:string}>();
   mark('notes_sql',notes.results.length);
   type Hit={kind:string;id:string;topic:string;type:string;summary:string;score:number;source:ReturnType<typeof sourceReference>;occurred_at:string|null;recorded_at:string|null;evidence:string;stance:string;vault_synced:boolean|null;indexed_at:string|null;conflict:boolean;revision?:number;source_refs?:string[];context?:string;context_source?:ReturnType<typeof sourceReference>};
-  const hits:Hit[]=[];
+  const hits:Hit[]=[],rankingText:string[]=[];
   const heads=memory.results.length?await db.prepare(`SELECT m.topic,m.type,COUNT(*) AS n FROM personal_memory m WHERE m.vault=? AND ${memoryCurrent} GROUP BY m.topic,m.type`).bind(env.WEBDAV_ROOT,at,at,at).all<{topic:string;type:string;n:number}>():{results:[]};
   mark('heads_sql',heads.results.length);
   for(const r of memory.results.slice(0,candidateLimit)){
@@ -70,6 +70,7 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
     const lines=renderMemory(r).replace(/\r\n?/g,'\n').split('\n'),line=lines.indexOf('## Summary')+3;
     const conflicting=heads.results.find(h=>h.topic===v.topic&&h.type===v.type);
     const contextLine=lines.indexOf('## Context',line)+3;
+    rankingText.push(v.topic+' '+v.summary+' '+v.context);
     hits.push({kind:'memory',id:v.memory_id,topic:v.topic,type:v.type,summary:v.summary,score,source:sourceReference(v.path,line,line),occurred_at:v.occurred_at,recorded_at:v.recorded_at,evidence:v.evidence,stance:v.stance,vault_synced:v.vault_synced,indexed_at:null,conflict:(conflicting?.n||0)>1,revision:v.revision,source_refs:v.source_refs,
       ...(o.detail==='context'?{context:v.context,...(v.context?{context_source:sourceReference(v.path,contextLine,contextLine+v.context.replace(/\r\n?/g,'\n').split('\n').length-1)}:{})}:{})});
   }
@@ -77,6 +78,7 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
     const score=base+scoreText(v.summary,title);
     // Activity renderer places summary after the progress heading; correction adds one metadata line.
     const lines=renderEvent(v,r.recorded_at).split('\n'),line=lines.indexOf('## 进展')+3;
+    rankingText.push(title+' '+v.summary+' '+v.details);
     hits.push({kind:'activity',id:r.event_id,topic:r.project,type:'activity',summary:v.summary,score,source:sourceReference(activityPath(r.event_id),line,line),occurred_at:r.occurred_at,recorded_at:r.recorded_at,evidence:v.evidence,stance:v.status,vault_synced:!!r.vault_synced,indexed_at:null,conflict:false,source_refs:v.sources});}
   const noteHeads=notes.results.map(n=>normalizeRecallText(n.path));
   const titleGrams=terms.grams.map(term=>({term,weight:100/(1+noteHeads.filter(head=>head.includes(term)).length)}));
@@ -85,10 +87,17 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
     const base=scoreText.normalized(body,noteHeads[i]);if(!base)continue;
     // Rare title/entity grams distinguish a destination or subject from broad diary coverage.
     const score=base+titleGrams.reduce((sum,g)=>sum+(noteHeads[i].includes(g.term)?g.weight:0),0);
+    rankingText.push(noteHeads[i]+' '+body);
     hits.push({kind:'note',id:n.path,topic:n.path,type:'note',summary:'',score,source:sourceReference(n.path,1,1),occurred_at:n.modified,recorded_at:null,evidence:'source_note',stance:'unclassified',vault_synced:null,indexed_at:n.indexed_at,conflict:false});
   }
   mark('score_candidates',hits.length);
+  const rarity=evidenceRarity(terms,rankingText);
+  const rankedNotes=hits.flatMap((hit,i)=>hit.kind==='note'?[{hit,rank:hit.score+rarity[i]}]:[])
+    .sort((a,b)=>b.rank-a.rank||a.hit.id.localeCompare(b.hit.id)).map(v=>v.hit);
   hits.sort((a,b)=>b.score-a.score||a.id.localeCompare(b.id));
+  // Reorder note slots only: body evidence must not displace submitted Memory/Activity.
+  let noteRank=0;
+  for(let i=0;i<hits.length;i++)if(hits[i].kind==='note')hits[i]=rankedNotes[noteRank++];
   const seen=new Set<string>();
   // Capture already deduplicates identical personal evidence. Distinct immutable memories
   // may share a summary while retaining different situations or revisions.
