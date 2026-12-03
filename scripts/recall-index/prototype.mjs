@@ -45,8 +45,8 @@ export const indexSchema=[
  `CREATE TRIGGER IF NOT EXISTS recall_root_delete AFTER DELETE ON index_meta WHEN OLD.key='root' BEGIN UPDATE recall_control SET seq=seq+1; ${rootEnqueue('OLD','delete')} END`,
 ];
 
-export function sourceAtoms(text){
- const normalized=normalizeRecallText(text),atoms=new Set();
+export function sourceAtoms(text,{literal=false}={}){
+ const normalized=literal?text.replace(/[A-Z]/g,c=>c.toLowerCase()):normalizeRecallText(text),atoms=new Set();
  for(const c of normalized)if(!/\s/u.test(c))atoms.add('c'+c.codePointAt(0).toString(16));
  for(const word of normalized.match(/[a-z0-9]+/g)||[])if(word.length<=128)atoms.add('w'+word);
  for(const run of normalized.match(/[\p{Script=Han}]+/gu)||[]){
@@ -82,13 +82,13 @@ export function backfillStatements(normalizer){
   WHERE ${eligible(s,p)} AND (SELECT target FROM recall_control)=?
   ON CONFLICT(key) DO UPDATE SET seq=excluded.seq,op=excluded.op`,bindings:[normalizer]};});
 }
-export function* fieldChunks(field,text){
+export function* fieldChunks(field,text,{literal=false,size=32768}={}){
  let chars=[],ordinal=0;
  for(const c of text){
   chars.push(c);
-  if(chars.length===32768){const value=chars.join('');yield {field,ordinal:ordinal++,text:value,atoms:sourceAtoms(value)};chars=chars.slice(-128);}
+  if(chars.length===size){const value=chars.join('');yield {field,ordinal:ordinal++,text:value,atoms:sourceAtoms(value,{literal})};chars=chars.slice(-128);}
  }
- if(chars.length>128||!ordinal){const value=chars.join('');yield {field,ordinal,text:value,atoms:sourceAtoms(value)};}
+ if(chars.length>128||!ordinal){const value=chars.join('');yield {field,ordinal,text:value,atoms:sourceAtoms(value,{literal})};}
 }
 
 export function publicationStatements(job,source,normalizer){
@@ -102,6 +102,9 @@ export function publicationStatements(job,source,normalizer){
   statements.push({sql:`DELETE FROM recall_chunk WHERE doc_key=? AND ${guard}`,bindings:[job.key,...condition]});
   const add=(field,ordinal,text,atoms)=>statements.push({sql:`INSERT INTO recall_chunk(doc_key,field,ordinal,text,atoms) SELECT ?,?,?,?,? WHERE ${guard}`,bindings:[...validateRow([job.key,field,ordinal,text,atoms]),...condition]});
   for(const field of ['title','summary','body'])for(const c of fieldChunks(field,normalizeRecallText(source[field])))if(c.text)add(field,c.ordinal,c.text,c.atoms);
+  // Normalization can remove literal terms still used by canonical SQL, e.g. 阶段.
+  // Smaller raw chunks bound atoms for high-cardinality Unicode text; no duplicate body is stored.
+  for(const c of fieldChunks('literal',source.title+'\n'+source.body,{literal:true,size:8192}))if(c.atoms)add(c.field,c.ordinal,'',c.atoms);
   const words=scopeWords(source.title+'\n'+source.body);for(let start=0;start<words.length;start+=400)add('scope',start/400,'',words.slice(start,start+400).join(' '));
  }else statements.push({sql:`DELETE FROM recall_doc WHERE key=? AND ${guard}`,bindings:[job.key,...condition]});
  statements.push({sql:'DELETE FROM recall_change WHERE key=? AND seq=? AND (SELECT target FROM recall_control)=?',bindings:condition});

@@ -118,6 +118,14 @@ test('coarse atoms retain every positive reference match over varied normalized 
  }finally{f.sql.close();}
 });
 
+test('coarse indexing preserves literal SQL terms removed by stage normalization',()=>{
+ const f=setup();try{
+  note(f,'fixture.md','第十三阶段已经完成');const index=createPrototypeIndex(f.sql);drain(index);
+  assert.deepEqual(index.lookupCandidates('fixture','阶段',{mode:'timeline'}).candidates.map(c=>c.id),['fixture.md']);
+  assert.deepEqual(index.lookupCandidates('fixture','phase 13',{mode:'timeline'}).candidates.map(c=>c.id),['fixture.md']);
+ }finally{f.sql.close();}
+});
+
 test('chunk overlap preserves atoms across boundaries and returns one source identity',()=>{
  const f=setup();try{
   const text='x'.repeat(32740)+'职业方向 career goals '+String.fromCodePoint(0x20000)+String.fromCodePoint(0x20001)+' '+ 'x'.repeat(300);
