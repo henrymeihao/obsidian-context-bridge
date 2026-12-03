@@ -14,7 +14,8 @@ import {queryTerms,compileRelevance,candidateTerms,normalizeRecallText,evidenceR
 export const recallLimits={candidatesPerStore:64,noteCandidates:64,sqlTokens:128,candidateTokenBudget:2048,notePreviewChars:512,excerptChars:1000} as const;
 // Opt-in local instrumentation only. No queries, paths, content, credentials or automatic logs.
 export type RecallDiagnostic={stage:string;wallMs:number;count:number};
-export type RecallExecution={observe?:(event:RecallDiagnostic)=>void;retainCandidates?:true};
+type NoteCandidate={path:string;preview:string;matched:string;modified:string|null;indexed_at:string};
+export type RecallExecution={observe?:(event:RecallDiagnostic)=>void;retainCandidates?:true;noteReads?:Map<string,Promise<D1Result<NoteCandidate>>>};
 export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:RecallExecution={}) {
   let stage:ReadStage='recall_prepare';
   try{
@@ -56,7 +57,9 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
   // json_each also has a "path" column: always qualify the note path in correlated subqueries.
   const noteMatch=match("CASE WHEN notes.lower_content='' THEN lower(notes.content) ELSE notes.lower_content END",true)+' OR '+match('notes.path');
   stage='notes_sql';
-  const notes = root!==env.WEBDAV_ROOT || o.types?.length ? {results:[]} : await db.prepare(`WITH candidates AS MATERIALIZED (
+  let noteReused=false;
+  const readNotes=()=>{
+   const sql=`WITH candidates AS MATERIALIZED (
     SELECT path,modified,indexed_at,substr(content,1,${previewChars}) ${previewChars?`|| ' ' || CASE WHEN instr(lower_content,'phase')>0 THEN substr(content,instr(lower_content,'phase'),20) ELSE '' END || ' ' || CASE WHEN instr(lower_content,'stage')>0 THEN substr(content,instr(lower_content,'stage'),20) ELSE '' END`:''} AS preview,
     (SELECT json_object('score',COALESCE(SUM((CASE WHEN ${match('notes.path')} THEN 16 ELSE 1 END)*json_extract(value,'$.weight')),0),
       'matched',COALESCE(group_concat(json_extract(value,'$.term'),char(10)),'')) FROM json_each(?) WHERE ${noteMatch}) AS evidence
@@ -65,8 +68,20 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
     AND NOT (path='Agent共享/最近动态.md' OR path LIKE 'Agent共享/活动记录/%' OR path LIKE 'Agent共享/项目/%' OR path LIKE 'Agent共享/个人记忆/事件/%' OR path LIKE 'Agent共享/个人记忆/主题/%')
     ${focus('notes.content','notes.path')}
     ) SELECT path,modified,indexed_at,preview,json_extract(evidence,'$.matched') AS matched,json_extract(evidence,'$.score') AS lexical
-    FROM candidates WHERE lexical>0 ORDER BY lexical DESC,path LIMIT ${cap}`).bind(JSON.stringify(tokens),from,to,JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),...focusParams).all<{path:string;preview:string;matched:string;modified:string|null;indexed_at:string}>();
-  mark('notes_sql',notes.results.length);
+    FROM candidates WHERE lexical>0 ORDER BY lexical DESC,path LIMIT ${cap}`;
+   const params=[JSON.stringify(tokens),from,to,JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),...focusParams];
+   // Reuse only within this request, with identical SQL, bindings and observed index version.
+   const {observedAt,sync,...indexVersion}=freshness;
+   const key=JSON.stringify([env.WEBDAV_ROOT,sql,params,indexVersion,sync?.generation]);
+   const cache=execution.noteReads,cached=cache?.get(key);
+   if(cached){noteReused=true;return cached;}
+   const pending=db.prepare(sql).bind(...params).all<NoteCandidate>();
+   if(!cache)return pending;
+   const tracked=pending.catch(error=>{cache.delete(key);throw error;});
+   cache.set(key,tracked);return tracked;
+  };
+  const notes = root!==env.WEBDAV_ROOT || o.types?.length ? {results:[]} : await readNotes();
+  mark(noteReused?'notes_reused':'notes_sql',notes.results.length);
   type Hit={kind:string;id:string;topic:string;type:string;summary:string;score:number;source:ReturnType<typeof sourceReference>;occurred_at:string|null;recorded_at:string|null;evidence:string;stance:string;vault_synced:boolean|null;indexed_at:string|null;conflict:boolean;revision?:number;source_refs?:string[];context?:string;context_source?:ReturnType<typeof sourceReference>};
   const hits:Hit[]=[],rankingText:string[]=[];
   stage='heads_sql';
