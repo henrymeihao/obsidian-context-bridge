@@ -9,11 +9,14 @@ import {retrieveContext} from '../src/retrieval.js';
 import {safeParts} from '../src/read.js';
 import {type SearchEnv} from '../src/search.js';
 import {evaluationCases,evaluateQuestions,scoreCase,summarizeEvaluation,verifyExcerpt} from './recall-evaluation.js';
+import {referenceCandidates} from './recall-reference.js';
 
 const args=process.argv.slice(2);
 const option=(key:string)=>{const index=args.indexOf(key);return index<0?undefined:args[index+1];};
 const casesArg=option('--cases'),outArg=option('--out'),snapshotArg=option('--snapshot'),responsesArg=option('--responses'),clockArg=option('--clock');
 const minimumArg=option('--min-coverage'),baselineArg=option('--baseline-report');
+const engine=z.enum(['legacy','full-field-reference']).parse(option('--engine')||'legacy');
+if(responsesArg&&engine!=='legacy')throw Error('Reference engine requires a frozen snapshot');
 const minimum=minimumArg===undefined?undefined:z.coerce.number().min(0).max(1).parse(minimumArg);
 if(!casesArg||!outArg||!!snapshotArg===!!responsesArg)throw Error('Usage: evaluate-consumption.ts --cases PRIVATE_JSON --out work/REPORT_JSON (--snapshot SQLITE --clock ISO | --responses PRIVATE_JSON)');
 const out=resolve(outArg),privateRoot=resolve('work');
@@ -51,10 +54,11 @@ try{
   const root=z.object({value:z.string().min(1)}).parse(db.prepare("SELECT value FROM index_meta WHERE key='root'").get()).value;
   safeParts(root);
   const sql=db;
+  let activeQuestion='';
   const adapter={prepare(query:string){
    const statement=sql.prepare(query);let values:SQLInputValue[]=[];
    const bound={bind(...inputs:SQLInputValue[]){values=inputs;return bound;},
-    async all(){return {results:statement.all(...values)};},
+    async all(){return {results:engine==='full-field-reference'?(referenceCandidates(sql,query,values,activeQuestion)??statement.all(...values)):statement.all(...values)};},
     async first(column?:string){const row=statement.get(...values);return column?row?.[column]??null:row??null;},
     async run(){throw Error('Evaluation is read-only');}};
    return bound;
@@ -79,7 +83,7 @@ try{
   mock.timers.enable({apis:['Date'],now:Date.parse(clock)});
   try{
    if(Date.now()!==Date.parse(clock)||new Date().toISOString()!==new Date(clock).toISOString())throw Error('Evaluation clock was not frozen');
-   rows=await evaluateQuestions(questions,request=>retrieveContext(env,request,reader),(hit,result)=>{
+   rows=await evaluateQuestions(questions,request=>{activeQuestion=request.query;return retrieveContext(env,request,reader);},(hit,result)=>{
     if(hit.vault_synced===false)return 'unverified';
     const live=!!result.source_verifications?.some(v=>v.path===hit.source.path),text=getText(hit.source.path,live);
     if(text===undefined)return 'unverified';
@@ -97,9 +101,9 @@ try{
  }
  const sources=(await readdir(resolve('src'))).filter(name=>name.endsWith('.ts')).sort();
  const codeIdentity=hash((await Promise.all(sources.map(async name=>name+'\0'+await readFile(resolve('src',name),'utf8')))).join('\0'));
- const evaluatorIdentity=hash(await readFile(new URL('./recall-evaluation.ts',import.meta.url),'utf8')+await readFile(new URL('./evaluate-consumption.ts',import.meta.url),'utf8'));
+ const evaluatorIdentity=hash(await readFile(new URL('./recall-evaluation.ts',import.meta.url),'utf8')+await readFile(new URL('./evaluate-consumption.ts',import.meta.url),'utf8')+await readFile(new URL('./recall-reference.ts',import.meta.url),'utf8'));
  const identity={protocol:'evidence-groups-at5-v1',casesSha256:hash(casesBytes),sourceSha256:sourceIdentity,clock,sourceBasis,evaluatorSha256:evaluatorIdentity,
-  codeSha256:codeIdentity,gitCommit:execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),dirty:!!execFileSync('git',['status','--porcelain'],{encoding:'utf8'}).trim(),node:process.version};
+  codeSha256:codeIdentity,engine,gitCommit:execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),dirty:!!execFileSync('git',['status','--porcelain'],{encoding:'utf8'}).trim(),node:process.version};
  const pairingKey=hash(JSON.stringify([identity.protocol,identity.casesSha256,identity.sourceSha256,identity.clock,identity.sourceBasis,identity.evaluatorSha256]));
  const metrics=summarizeEvaluation(rows);
  const reasons:string[]=[],regressions:string[]=[];
