@@ -31,13 +31,13 @@ try{
  for(let i=0;i<1000;i++){const step=index.advance();processed+=step.committed;if(!step.attempted)break;if(i===999)throw Error('Index did not converge');}
  const path=c=>c.kind==='note'?c.id:c.kind==='memory'?`Agent共享/个人记忆/事件/${c.id}.md`:`Agent共享/活动记录/${c.id}.md`;
  const rows=cases.map(c=>{
-  const result=index.lookupCandidates(root,c.query);if(result.status!=='ready')throw Error('Index is not ready');
+  const result=index.lookupCandidates(root,c.query,{mode:'timeline'});if(result.status!=='ready')throw Error('Index is not ready');
   const found=new Set(result.candidates.map(path));
   return {id:c.id,candidates:result.candidates.length,requiredGroups:c.expected.length,foundGroups:c.expected.filter(group=>group.some(p=>found.has(p))).length};
  });
  if(sha(await readFile(input))!==sourceHash)throw Error('Original snapshot changed');
  if(canonicalFingerprint()!==canonicalBefore)throw Error('Indexing changed canonical records in the copy');
- const report={protocol:'coarse-index-candidates-v1',scope:'Candidate inclusion only; no final ranking, temporal/focus/type filters, live citations, answers or total cost evaluated.',
+ const report={protocol:'coarse-index-candidates-v2',scope:'All-history candidate inclusion only; no final ranking, constrained scope matrix, live citations, answers or total cost evaluated.',
   identity:{sourceSha256:sourceHash,casesSha256:sha(caseBytes),annotationClock:get('--clock'),definitionId,canonicalBefore},processed,
   documents:db.prepare('SELECT kind,COUNT(*) AS n FROM recall_doc GROUP BY kind').all(),
   allRequiredGroupsPresent:rows.filter(r=>r.foundGroups===r.requiredGroups).length,cases:rows.length,rows};

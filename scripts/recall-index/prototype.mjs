@@ -1,5 +1,6 @@
 import {normalizeRecallText,queryTerms} from '../../src/recall-query.ts';
 import {createHash} from 'node:crypto';
+import {compileScope,scopeWords,scopeAtom} from './scope.mjs';
 
 const mirrorPrefixes=['Agent共享/活动记录/','Agent共享/项目/','Agent共享/个人记忆/事件/','Agent共享/个人记忆/主题/'];
 const permittedNote=column=>`NOT (${column}='Agent共享/最近动态.md' OR ${mirrorPrefixes.map(p=>`${column} LIKE '${p}%'`).join(' OR ')})`;
@@ -81,8 +82,19 @@ export function* fieldChunks(field,text){
 }
 
 export const definitionId=createHash('sha256').update(JSON.stringify([
- normalizeRecallText.toString(),sourceAtoms.toString(),queryAtoms.toString(),fieldChunks.toString(),rowBudget,sources.map(s=>s.query),indexSchema,createPrototypeIndex.toString(),
+ normalizeRecallText.toString(),sourceAtoms.toString(),queryAtoms.toString(),fieldChunks.toString(),scopeWords.toString(),scopeAtom.toString(),rowBudget,sources.map(s=>s.query),indexSchema,createPrototypeIndex.toString(),
 ])).digest('hex');
+
+export function candidateLookup(root,query,options={},normalizer=definitionId){
+ const scope=compileScope(query,options),atoms=queryAtoms(query);
+ if(!atoms.length)return null;
+ return {sql:`WITH scope AS MATERIALIZED (SELECT json(?) AS v),readiness AS MATERIALIZED (
+  SELECT (SELECT target FROM recall_control)=? AND NOT EXISTS(SELECT 1 FROM recall_change WHERE root=?) AS ready)
+  SELECT 0 AS marker,ready,NULL AS key,NULL AS kind,NULL AS id FROM readiness
+  UNION ALL SELECT DISTINCT 1,1,d.key,d.kind,d.id FROM recall_atoms f JOIN recall_chunk c ON c.rowid=f.rowid JOIN recall_doc d ON d.key=c.doc_key CROSS JOIN readiness r CROSS JOIN scope x
+  WHERE r.ready=1 AND f.atoms MATCH ? AND d.root=? AND d.normalizer=? AND ${scope.predicate}`,
+  bindings:[scope.json,normalizer,root,atoms.map(a=>'"'+a+'"').join(' OR '),root,normalizer]};
+}
 
 // Local candidate-index prototype only. Scope, final ranking and citations stay with the read engine.
 export function createPrototypeIndex(db,{normalizer=definitionId,replace}={}){
@@ -131,6 +143,9 @@ export function createPrototypeIndex(db,{normalizer=definitionId,replace}={}){
        if(!chunk.text)continue;
        db.prepare('INSERT INTO recall_chunk(doc_key,field,ordinal,text,atoms) VALUES(?,?,?,?,?)').run(...validateRow([job.key,field,chunk.ordinal,chunk.text,chunk.atoms]));
       }
+      const words=scopeWords(source.title+'\n'+source.body);
+      for(let start=0;start<words.length;start+=400)db.prepare('INSERT INTO recall_chunk(doc_key,field,ordinal,text,atoms) VALUES(?,?,?,?,?)')
+       .run(...validateRow([job.key,'scope',start/400,'',words.slice(start,start+400).join(' ')]));
      }
      else db.prepare(`DELETE FROM recall_doc WHERE key=? AND ${guard}`).run(job.key,job.key,job.seq,normalizer);
      committed+=db.prepare('DELETE FROM recall_change WHERE key=? AND seq=? AND (SELECT target FROM recall_control)=?').run(job.key,job.seq,normalizer).changes;
@@ -138,18 +153,11 @@ export function createPrototypeIndex(db,{normalizer=definitionId,replace}={}){
    }
    return {attempted:jobs.length,committed};
   },
-  lookupCandidates(root,query){
+  lookupCandidates(root,query,options={}){
+   const plan=candidateLookup(root,query,options,normalizer);
    if(db.prepare('SELECT target FROM recall_control').get()?.target!==normalizer)return {status:'pending',candidates:[]};
-   const atoms=queryAtoms(query);if(!atoms.length)return {status:'unsupported',candidates:[]};
-   const rows=db.prepare(`WITH readiness AS MATERIALIZED (
-    SELECT (SELECT target FROM recall_control)=? AND NOT EXISTS(SELECT 1 FROM recall_change WHERE root=?) AS ready)
-    SELECT 0 AS marker,ready,NULL AS key,NULL AS kind,NULL AS id FROM readiness
-    UNION ALL SELECT DISTINCT 1,1,d.key,d.kind,d.id FROM recall_atoms f JOIN recall_chunk c ON c.rowid=f.rowid JOIN recall_doc d ON d.key=c.doc_key CROSS JOIN readiness r
-    WHERE r.ready=1 AND f.atoms MATCH ? AND d.root=? AND d.normalizer=?
-    AND CASE d.kind
-     WHEN 'note' THEN d.root=(SELECT value FROM index_meta WHERE key='root') AND EXISTS(SELECT 1 FROM notes WHERE path=d.id AND indexed_at=d.source_version)
-     WHEN 'memory' THEN EXISTS(SELECT 1 FROM personal_memory WHERE vault=d.root AND memory_id=d.id AND fingerprint=d.source_version)
-     WHEN 'activity' THEN EXISTS(SELECT 1 FROM shared_activity WHERE vault=d.root AND event_id=d.id AND fingerprint=d.source_version) ELSE 0 END`).all(normalizer,root,atoms.map(a=>'"'+a+'"').join(' OR '),root,normalizer);
+   if(!plan)return {status:'unsupported',candidates:[]};
+   const rows=db.prepare(plan.sql).all(...plan.bindings);
    const marker=rows.find(r=>r.marker===0);
    return marker.ready?{status:'ready',candidates:rows.filter(r=>r.marker===1)}:{status:'pending',candidates:[]};
   },
