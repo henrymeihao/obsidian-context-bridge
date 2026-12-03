@@ -28,7 +28,7 @@ export const indexSchema=[
  `CREATE INDEX IF NOT EXISTS recall_change_root ON recall_change(root,seq)`,
  `CREATE TABLE IF NOT EXISTS recall_doc(key TEXT PRIMARY KEY,root TEXT NOT NULL,kind TEXT NOT NULL,id TEXT NOT NULL,seq INTEGER NOT NULL,normalizer TEXT NOT NULL,source_version TEXT NOT NULL)`,
  `CREATE INDEX IF NOT EXISTS recall_doc_root ON recall_doc(root,normalizer)`,
- `CREATE TABLE IF NOT EXISTS recall_chunk(doc_key TEXT NOT NULL,field TEXT NOT NULL,ordinal INTEGER NOT NULL,text TEXT NOT NULL,atoms TEXT NOT NULL,PRIMARY KEY(doc_key,field,ordinal))`,
+ `CREATE TABLE IF NOT EXISTS recall_chunk(chunk_id INTEGER PRIMARY KEY,doc_key TEXT NOT NULL,field TEXT NOT NULL,ordinal INTEGER NOT NULL,text TEXT NOT NULL,atoms TEXT NOT NULL,UNIQUE(doc_key,field,ordinal))`,
  `CREATE VIRTUAL TABLE IF NOT EXISTS recall_atoms USING fts5(atoms, tokenize='ascii')`,
  `CREATE TRIGGER IF NOT EXISTS recall_doc_delete BEFORE DELETE ON recall_doc BEGIN DELETE FROM recall_chunk WHERE doc_key=OLD.key; END`,
  `CREATE TRIGGER IF NOT EXISTS recall_chunk_insert AFTER INSERT ON recall_chunk BEGIN INSERT INTO recall_atoms(rowid,atoms) VALUES(NEW.rowid,NEW.atoms); END`,
@@ -93,7 +93,8 @@ export function createPrototypeIndex(db,{normalizer=definitionId,replace}={}){
    if(!/^[a-z0-9_]+$/.test(row.name))throw Error('Invalid owned trigger name');db.prepare(`DROP TRIGGER ${row.name}`).run();
   }
   const old=db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='recall_doc'").get();
-  if(old&&db.prepare('PRAGMA table_info(recall_doc)').all().map(c=>c.name).join(',')!=='key,root,kind,id,seq,normalizer,source_version'){
+  const chunks=db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='recall_chunk'").get();
+  if(old&&db.prepare('PRAGMA table_info(recall_doc)').all().map(c=>c.name).join(',')!=='key,root,kind,id,seq,normalizer,source_version'||chunks&&db.prepare('PRAGMA table_info(recall_chunk)').all().map(c=>c.name).join(',')!=='chunk_id,doc_key,field,ordinal,text,atoms'){
    db.exec('DROP TABLE IF EXISTS recall_atoms; DROP TABLE IF EXISTS recall_chunk; DROP TABLE recall_doc');
   }
   for(const sql of indexSchema){const name=sql.match(/^CREATE TRIGGER IF NOT EXISTS ([a-z0-9_]+)/)?.[1];if(name)db.prepare(`DROP TRIGGER IF EXISTS ${name}`).run();}

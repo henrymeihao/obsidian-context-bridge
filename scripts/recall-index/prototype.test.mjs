@@ -155,3 +155,15 @@ test('generated mirrors do not create index work and moves out of eligible notes
   assert.equal(index.lookupCandidates('fixture','Orchid').candidates.length,0);
  }finally{f.sql.close();}
 });
+
+test('database compaction preserves chunk identities and FTS source association',()=>{
+ const f=setup();try{
+  note(f,'first.md','Orchid');note(f,'second.md','Quartz');const index=createPrototypeIndex(f.sql);drain(index);
+  f.sql.prepare("DELETE FROM notes WHERE path='first.md'").run();drain(index);
+  const before=f.sql.prepare('SELECT chunk_id,doc_key,field,ordinal FROM recall_chunk ORDER BY chunk_id').all();
+  f.sql.exec('VACUUM');
+  assert.deepEqual(f.sql.prepare('SELECT chunk_id,doc_key,field,ordinal FROM recall_chunk ORDER BY chunk_id').all(),before);
+  assert.deepEqual(index.lookupCandidates('fixture','Quartz').candidates.map(c=>c.id),['second.md']);
+  assert.equal(index.lookupCandidates('fixture','Orchid').candidates.length,0);
+ }finally{f.sql.close();}
+});

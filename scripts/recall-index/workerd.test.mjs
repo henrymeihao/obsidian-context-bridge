@@ -19,7 +19,7 @@ test('actual workerd D1 supports the change log and FTS without a network call',
   const update="UPDATE notes SET seen_generation='next'";
   const ma=await base.prepare(update).run(),mb=await indexed.prepare(update).run();
   assert.equal((await indexed.prepare('SELECT COUNT(*) AS n FROM recall_change').first()).n,1);
-  await indexed.batch([indexed.prepare("INSERT INTO recall_doc VALUES('fixture','fixture','note','fixture.md',1,'fixture','2026-01-01')"),indexed.prepare("INSERT INTO recall_chunk VALUES('fixture','body',0,'Orchid','worchid')"),indexed.prepare('DELETE FROM recall_change')]);
+  await indexed.batch([indexed.prepare("INSERT INTO recall_doc VALUES('fixture','fixture','note','fixture.md',1,'fixture','2026-01-01')"),indexed.prepare("INSERT INTO recall_chunk(doc_key,field,ordinal,text,atoms) VALUES('fixture','body',0,'Orchid','worchid')"),indexed.prepare('DELETE FROM recall_change')]);
   assert.equal((await indexed.prepare("SELECT COUNT(*) AS n FROM recall_atoms WHERE atoms MATCH 'worchid'").first()).n,1);
   await indexed.prepare("DELETE FROM notes WHERE path='fixture.md'").run();
   assert.equal((await indexed.prepare('SELECT COUNT(*) AS n FROM recall_change').first()).n,1);
@@ -40,7 +40,7 @@ test('normalization expansion is partitioned below the documented D1 row budget'
   for(const chunk of fieldChunks('body',normalized)){
    const values=['size',chunk.field,chunk.ordinal,chunk.text,chunk.atoms],bytes=rowBytes(values);
    assert.ok(bytes<=rowBudget);maxBytes=Math.max(maxBytes,bytes);
-   await db.prepare('INSERT INTO recall_chunk VALUES(?,?,?,?,?)').bind(...values).run();chunks++;
+   await db.prepare('INSERT INTO recall_chunk(doc_key,field,ordinal,text,atoms) VALUES(?,?,?,?,?)').bind(...values).run();chunks++;
   }
   assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM recall_chunk').first()).n,chunks);
   console.log(JSON.stringify({originalBytes:Buffer.byteLength(original),normalizedBytes:Buffer.byteLength(normalized),chunks,maxBytes,scope:'explicit application row budget; local runtime did not enforce cloud limits'}));
