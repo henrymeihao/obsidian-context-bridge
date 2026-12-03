@@ -10,7 +10,7 @@ export const recallSchema=z.object({query:z.string().trim().min(1).max(500),focu
   .refine(v=>!v.from||!v.to||Date.parse(v.from)<=Date.parse(v.to),'Invalid time range');
 export type RecallOptions=z.input<typeof recallSchema>;
 export {queryTerms,relevance} from './recall-query.js';
-import {queryTerms,compileRelevance,candidateTerms,normalizeRecallText,evidenceRarity} from './recall-query.js';
+import {queryTerms,compileRelevance,candidateTerms,normalizeRecallText,evidenceRarity,statementLines} from './recall-query.js';
 export const recallLimits={candidatesPerStore:64,noteCandidates:64,sqlTokens:128,candidateTokenBudget:2048,notePreviewChars:512,excerptChars:1000} as const;
 // Opt-in local instrumentation only. No queries, paths, content, credentials or automatic logs.
 export type RecallDiagnostic={stage:string;wallMs:number;count:number};
@@ -130,8 +130,9 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
   // may share a summary while retaining different situations or revisions.
   const unique=hits.filter(h=>{const key=JSON.stringify(h.kind==='memory'?[h.kind,h.id]:[h.kind,h.topic,h.summary]);if(seen.has(key))return false;seen.add(key);return true;});
   mark('sort_dedup',unique.length);
-  // Fetch a single attributable line for selected notes, never whole bodies.
-  const selected=execution.retainCandidates?unique:unique.slice(0,o.limit),paths=selected.filter(h=>h.kind==='note').map(h=>h.id);
+  // Why questions need nearby rationale; fact lookups retain whole-document candidate ranking.
+  const explanation=/为什么|为何|理由|原因|\bwhy\b/i.test(o.query);
+  const selected=execution.retainCandidates||explanation?unique:unique.slice(0,o.limit),paths=selected.filter(h=>h.kind==='note').map(h=>h.id);
   let sourceChanged=false;
   if(paths.length){
     stage='excerpt_sql';
@@ -139,6 +140,7 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
     const excerpts=await db.prepare(`WITH normalized AS MATERIALIZED (
       SELECT notes.path,replace(replace(notes.content,char(13)||char(10),char(10)),char(13),char(10)) AS text
       FROM json_each(?) v JOIN notes ON notes.path=json_extract(v.value,'$.path') AND notes.indexed_at=json_extract(v.value,'$.indexed_at')
+      WHERE (SELECT value FROM index_meta WHERE key='root')=?
       ), located AS MATERIALIZED (
       SELECT path,text,
       COALESCE((WITH folded_quote AS MATERIALIZED (SELECT lower(normalized.text) AS body,lower(normalized.path) AS head)
@@ -148,12 +150,25 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
         ORDER BY in_title DESC,weight DESC,size DESC LIMIT 1),1+length(text)-length(ltrim(text,char(10)||char(9)||' '))) AS pos
       FROM normalized)
       SELECT path,1+length(substr(text,1,pos-1))-length(replace(substr(text,1,pos-1),char(10),'')) AS line,
-        substr(substr(text,pos,${recallLimits.excerptChars}),1,CASE WHEN instr(substr(text,pos,${recallLimits.excerptChars}),char(10))>0 THEN instr(substr(text,pos,${recallLimits.excerptChars}),char(10))-1 ELSE ${recallLimits.excerptChars} END) AS excerpt FROM located`)
-      .bind(JSON.stringify(versions),JSON.stringify(tokens)).all<{path:string;line:number;excerpt:string}>();
-    const usable=excerpts.results.filter(row=>row.excerpt.trim());
-    for(const row of usable){const hit=selected.find(h=>h.kind==='note'&&h.id===row.path)!;hit.summary=row.excerpt;hit.source=sourceReference(row.path,row.line,row.line);}
+        substr(substr(text,pos,${recallLimits.excerptChars}),1,CASE WHEN instr(substr(text,pos,${recallLimits.excerptChars}),char(10))>0 THEN instr(substr(text,pos,${recallLimits.excerptChars}),char(10))-1 ELSE ${recallLimits.excerptChars} END) AS excerpt,
+        ${explanation?`substr(text,pos,${recallLimits.excerptChars})`:"''"} AS ranking_text FROM located`)
+      .bind(JSON.stringify(versions),env.WEBDAV_ROOT,JSON.stringify(tokens)).all<{path:string;line:number;excerpt:string;ranking_text:string}>();
+    const usable=excerpts.results.flatMap(row=>{
+      if(!explanation)return row.excerpt.trim()?[row]:[];
+      const statements=statementLines(row.ranking_text,o.query),first=statements[0];
+      return first?[{...row,line:row.line+first.offset,excerpt:first.raw,ranking_text:statements.map(s=>s.text).join(' ')}]:[];
+    });
+    const quoted:{hit:Hit;text:string}[]=[];
+    for(const row of usable){const hit=selected.find(h=>h.kind==='note'&&h.id===row.path)!;hit.summary=row.excerpt;hit.source=sourceReference(row.path,row.line,row.line);if(explanation)quoted.push({hit,text:normalizeRecallText(row.ranking_text)});}
     const read=new Set(usable.map(r=>r.path));
     for(let i=selected.length-1;i>=0;i--)if(selected[i].kind==='note'&&!read.has(selected[i].id)){selected.splice(i,1);sourceChanged=true;}
+    if(explanation){
+      const quoteRarity=evidenceRarity(terms,quoted.map(q=>q.hit.id+' '+q.text));
+      const ranked=quoted.map((q,i)=>({hit:q.hit,rank:scoreText.normalized(q.text,normalizeRecallText(q.hit.id))+quoteRarity[i]}))
+        .sort((a,b)=>b.rank-a.rank||a.hit.id.localeCompare(b.hit.id)).map(q=>q.hit);
+      let position=0;
+      for(let i=0;i<selected.length;i++)if(selected[i].kind==='note')selected[i]=ranked[position++];
+    }
   }
   mark('excerpt_sql',paths.length);
   stage='view_conflicts_sql';
@@ -161,7 +176,8 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
   mark('view_conflicts_sql',viewConflicts.results.length);
   stage='response_assembly';
   const stale=!freshness.lastFullScanAt||Date.now()-Date.parse(freshness.lastFullScanAt)>15*60000||!freshness.sync?.complete;
-  return {query:o.query,...(o.focus?{focus:o.focus}:{}),mode:o.mode,detail:o.detail,as_of:at,matches:selected,insufficient_evidence:selected.length===0,
+  const matches=execution.retainCandidates?selected:selected.slice(0,o.limit);
+  return {query:o.query,...(o.focus?{focus:o.focus}:{}),mode:o.mode,detail:o.detail,as_of:at,matches,insufficient_evidence:matches.length===0,
     conflicts:unique.some(h=>h.conflict),view_conflicts:viewConflicts.results,candidate_truncated:sourceChanged||allTokens.length>tokens.length||[memory,activity,notes].some(s=>s.results.length===cap),
     freshness:{notes: freshness,notes_stale:stale,notes_root_matches:root===env.WEBDAV_ROOT,memory_activity:'Live D1 submitted records; independent of note index. Pending vault files are not live citations.'},
     coverage:'Only submitted memories/activities and indexed permitted Markdown. Unseen chats are not collected. No match is insufficient evidence, not proof of no history. Types filters select personal-memory types; topics filter stable Memory topics, Activity projects and note text/path. Notes are unclassified evidence, never automatically current facts.',
