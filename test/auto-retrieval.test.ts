@@ -146,7 +146,7 @@ test('current Kooko performance outcomes route to the current resume rather than
   const r=await retrieveContext(f.env,{query:'我在百度 Kooko 上做了哪些性能优化，当前有哪些量化结果？'},localReader(f));
   assert.equal(r.routing.intent,'current-source');
   assert.equal(r.matches[0]?.id,'职业与工作/简历与月度回顾/2026-11-30.md');
-  assert.ok(r.source_verifications.some(s=>s.path==='职业与工作/简历与月度回顾/2026-11-30.md'));
+  assert.ok('source_verifications' in r&&r.source_verifications.some(s=>s.path==='职业与工作/简历与月度回顾/2026-11-30.md'));
  }finally{f.sql.close();}
 });
 
