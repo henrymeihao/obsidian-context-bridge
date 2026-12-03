@@ -1,5 +1,6 @@
 import {normalizeRecallText,queryTerms} from '../../src/recall-query.ts';
 import {createHash} from 'node:crypto';
+import {compileScope,scopeWords,scopeAtom} from './scope.mjs';
 
 const mirrorPrefixes=['Agent共享/活动记录/','Agent共享/项目/','Agent共享/个人记忆/事件/','Agent共享/个人记忆/主题/'];
 const permittedNote=column=>`NOT (${column}='Agent共享/最近动态.md' OR ${mirrorPrefixes.map(p=>`${column} LIKE '${p}%'`).join(' OR ')})`;
@@ -44,8 +45,8 @@ export const indexSchema=[
  `CREATE TRIGGER IF NOT EXISTS recall_root_delete AFTER DELETE ON index_meta WHEN OLD.key='root' BEGIN UPDATE recall_control SET seq=seq+1; ${rootEnqueue('OLD','delete')} END`,
 ];
 
-export function sourceAtoms(text){
- const normalized=normalizeRecallText(text),atoms=new Set();
+export function sourceAtoms(text,{literal=false}={}){
+ const normalized=literal?text.replace(/[A-Z]/g,c=>c.toLowerCase()):normalizeRecallText(text),atoms=new Set();
  for(const c of normalized)if(!/\s/u.test(c))atoms.add('c'+c.codePointAt(0).toString(16));
  for(const word of normalized.match(/[a-z0-9]+/g)||[])if(word.length<=128)atoms.add('w'+word);
  for(const run of normalized.match(/[\p{Script=Han}]+/gu)||[]){
@@ -71,18 +72,59 @@ function transaction(db,work){db.exec('BEGIN IMMEDIATE');try{const result=work()
 export const rowBudget=1_000_000;
 export function rowBytes(values){return values.reduce((sum,v)=>sum+(typeof v==='string'?new TextEncoder().encode(v).length:8),0);}
 function validateRow(values){if(rowBytes(values)>rowBudget)throw Error('Derived row exceeds its byte budget');return values;}
-export function* fieldChunks(field,text){
+export function sourceQuery(job){
+ const source=sources.find(s=>s.kind===job.kind);if(!source)throw Error('Unknown canonical source kind');
+ return {sql:source.query,bindings:[job.id,job.root]};
+}
+export function backfillStatements(normalizer){
+ return sources.map(s=>{const p='s',root=s.root(p),id=s.id(p);return {sql:`INSERT INTO recall_change(key,root,kind,id,seq,op)
+  SELECT json_array(${root},'${s.kind}',${id}),${root},'${s.kind}',${id},seq,'upsert' FROM ${s.table} s CROSS JOIN recall_control
+  WHERE ${eligible(s,p)} AND (SELECT target FROM recall_control)=?
+  ON CONFLICT(key) DO UPDATE SET seq=excluded.seq,op=excluded.op`,bindings:[normalizer]};});
+}
+export function* fieldChunks(field,text,{literal=false,size=32768}={}){
  let chars=[],ordinal=0;
  for(const c of text){
   chars.push(c);
-  if(chars.length===32768){const value=chars.join('');yield {field,ordinal:ordinal++,text:value,atoms:sourceAtoms(value)};chars=chars.slice(-128);}
+  if(chars.length===size){const value=chars.join('');yield {field,ordinal:ordinal++,text:value,atoms:sourceAtoms(value,{literal})};chars=chars.slice(-128);}
  }
- if(chars.length>128||!ordinal){const value=chars.join('');yield {field,ordinal,text:value,atoms:sourceAtoms(value)};}
+ if(chars.length>128||!ordinal){const value=chars.join('');yield {field,ordinal,text:value,atoms:sourceAtoms(value,{literal})};}
+}
+
+export function publicationStatements(job,source,normalizer){
+ const guard="EXISTS(SELECT 1 FROM recall_change WHERE key=? AND seq=?) AND (SELECT target FROM recall_control)=?";
+ const condition=[job.key,job.seq,normalizer],statements=[];
+ if(source){
+  if([source.title,source.summary,source.body,source.version].some(v=>typeof v!=='string'))throw Error('Invalid source projection');
+  statements.push({sql:`INSERT INTO recall_doc(key,root,kind,id,seq,normalizer,source_version) SELECT ?,?,?,?,?,?,? WHERE ${guard}
+   ON CONFLICT(key) DO UPDATE SET seq=excluded.seq,normalizer=excluded.normalizer,source_version=excluded.source_version`,
+   bindings:[...validateRow([job.key,job.root,job.kind,job.id,job.seq,normalizer,source.version]),...condition]});
+  statements.push({sql:`DELETE FROM recall_chunk WHERE doc_key=? AND ${guard}`,bindings:[job.key,...condition]});
+  const add=(field,ordinal,text,atoms)=>statements.push({sql:`INSERT INTO recall_chunk(doc_key,field,ordinal,text,atoms) SELECT ?,?,?,?,? WHERE ${guard}`,bindings:[...validateRow([job.key,field,ordinal,text,atoms]),...condition]});
+  for(const field of ['title','summary','body'])for(const c of fieldChunks(field,normalizeRecallText(source[field])))if(c.text)add(field,c.ordinal,c.text,c.atoms);
+  // Normalization can remove literal terms still used by canonical SQL, e.g. 阶段.
+  // Smaller raw chunks bound atoms for high-cardinality Unicode text; no duplicate body is stored.
+  for(const c of fieldChunks('literal',source.title+'\n'+source.body,{literal:true,size:8192}))if(c.atoms)add(c.field,c.ordinal,'',c.atoms);
+  const words=scopeWords(source.title+'\n'+source.body);for(let start=0;start<words.length;start+=400)add('scope',start/400,'',words.slice(start,start+400).join(' '));
+ }else statements.push({sql:`DELETE FROM recall_doc WHERE key=? AND ${guard}`,bindings:[job.key,...condition]});
+ statements.push({sql:'DELETE FROM recall_change WHERE key=? AND seq=? AND (SELECT target FROM recall_control)=?',bindings:condition});
+ return statements;
 }
 
 export const definitionId=createHash('sha256').update(JSON.stringify([
- normalizeRecallText.toString(),sourceAtoms.toString(),queryAtoms.toString(),fieldChunks.toString(),rowBudget,sources.map(s=>s.query),indexSchema,createPrototypeIndex.toString(),
+ normalizeRecallText.toString(),sourceAtoms.toString(),queryAtoms.toString(),fieldChunks.toString(),scopeWords.toString(),scopeAtom.toString(),publicationStatements.toString(),rowBudget,sources.map(s=>s.query),indexSchema,createPrototypeIndex.toString(),
 ])).digest('hex');
+
+export function candidateLookup(root,query,options={},normalizer=definitionId){
+ const scope=compileScope(query,options),atoms=queryAtoms(query);
+ if(!atoms.length)return null;
+ return {sql:`WITH scope AS MATERIALIZED (SELECT json(?) AS v),readiness AS MATERIALIZED (
+  SELECT (SELECT target FROM recall_control)=? AND NOT EXISTS(SELECT 1 FROM recall_change WHERE root=?) AS ready)
+  SELECT 0 AS marker,ready,NULL AS key,NULL AS kind,NULL AS id FROM readiness
+  UNION ALL SELECT DISTINCT 1,1,d.key,d.kind,d.id FROM recall_atoms f JOIN recall_chunk c ON c.rowid=f.rowid JOIN recall_doc d ON d.key=c.doc_key CROSS JOIN readiness r CROSS JOIN scope x
+  WHERE r.ready=1 AND f.atoms MATCH ? AND d.root=? AND d.normalizer=? AND ${scope.predicate}`,
+  bindings:[scope.json,normalizer,root,atoms.map(a=>'"'+a+'"').join(' OR '),root,normalizer]};
+}
 
 // Local candidate-index prototype only. Scope, final ranking and citations stay with the read engine.
 export function createPrototypeIndex(db,{normalizer=definitionId,replace}={}){
@@ -100,56 +142,32 @@ export function createPrototypeIndex(db,{normalizer=definitionId,replace}={}){
   for(const sql of indexSchema){const name=sql.match(/^CREATE TRIGGER IF NOT EXISTS ([a-z0-9_]+)/)?.[1];if(name)db.prepare(`DROP TRIGGER IF EXISTS ${name}`).run();}
   for(const sql of indexSchema)db.prepare(sql).run();
   if(!db.prepare("UPDATE recall_control SET target=?,seq=seq+1 WHERE target='' OR target=?").run(normalizer,replace??null).changes)return;
-  for(const s of sources){
-   const p='s',root=s.root(p),id=s.id(p);
-   db.prepare(`INSERT INTO recall_change(key,root,kind,id,seq,op)
-    SELECT json_array(${root},'${s.kind}',${id}),${root},'${s.kind}',${id},seq,'upsert' FROM ${s.table} s CROSS JOIN recall_control WHERE ${eligible(s,p)}
-    ON CONFLICT(key) DO UPDATE SET seq=excluded.seq,op=excluded.op`).run();
-  }
+  for(const statement of backfillStatements(normalizer))db.prepare(statement.sql).run(...statement.bindings);
  });
  const projection=job=>{
-  const source=sources.find(s=>s.kind===job.kind);if(!source)throw Error('Unknown canonical source kind');
-  const row=db.prepare(source.query).get(job.id,job.root);
+  const plan=sourceQuery(job),row=db.prepare(plan.sql).get(...plan.bindings);
   if(row&&[row.title,row.summary,row.body].some(v=>typeof v!=='string'))throw Error('Invalid canonical source projection');
   return row;
  };
- const guard="EXISTS(SELECT 1 FROM recall_change WHERE key=? AND seq=?) AND (SELECT target FROM recall_control)=?";
  return {
   pending(root){return db.prepare('SELECT COUNT(*) AS n FROM recall_change WHERE root=?').get(root).n;},
   advance({limit=64,beforeCommit=()=>{}}={}){
    const jobs=db.prepare('SELECT * FROM recall_change ORDER BY seq,key LIMIT ?').all(limit);let committed=0;
    for(const job of jobs){
-    const source=projection(job),fields=source?[source.title,source.summary,source.body].map(normalizeRecallText):null;
+    const source=projection(job),statements=publicationStatements(job,source,normalizer);
     beforeCommit(job);
     transaction(db,()=>{
-     if(fields){
-      const valid=db.prepare(`SELECT 1 AS ok WHERE ${guard}`).get(job.key,job.seq,normalizer);if(!valid)return;
-      db.prepare('INSERT INTO recall_doc(key,root,kind,id,seq,normalizer,source_version) VALUES(?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET seq=excluded.seq,normalizer=excluded.normalizer,source_version=excluded.source_version')
-       .run(...validateRow([job.key,job.root,job.kind,job.id,job.seq,normalizer,source.version]));
-      db.prepare('DELETE FROM recall_chunk WHERE doc_key=?').run(job.key);
-      for(const [i,field] of ['title','summary','body'].entries())for(const chunk of fieldChunks(field,fields[i])){
-       if(!chunk.text)continue;
-       db.prepare('INSERT INTO recall_chunk(doc_key,field,ordinal,text,atoms) VALUES(?,?,?,?,?)').run(...validateRow([job.key,field,chunk.ordinal,chunk.text,chunk.atoms]));
-      }
-     }
-     else db.prepare(`DELETE FROM recall_doc WHERE key=? AND ${guard}`).run(job.key,job.key,job.seq,normalizer);
-     committed+=db.prepare('DELETE FROM recall_change WHERE key=? AND seq=? AND (SELECT target FROM recall_control)=?').run(job.key,job.seq,normalizer).changes;
+     let last;for(const statement of statements)last=db.prepare(statement.sql).run(...statement.bindings);
+     committed+=last.changes;
     });
    }
    return {attempted:jobs.length,committed};
   },
-  lookupCandidates(root,query){
+  lookupCandidates(root,query,options={}){
+   const plan=candidateLookup(root,query,options,normalizer);
    if(db.prepare('SELECT target FROM recall_control').get()?.target!==normalizer)return {status:'pending',candidates:[]};
-   const atoms=queryAtoms(query);if(!atoms.length)return {status:'unsupported',candidates:[]};
-   const rows=db.prepare(`WITH readiness AS MATERIALIZED (
-    SELECT (SELECT target FROM recall_control)=? AND NOT EXISTS(SELECT 1 FROM recall_change WHERE root=?) AS ready)
-    SELECT 0 AS marker,ready,NULL AS key,NULL AS kind,NULL AS id FROM readiness
-    UNION ALL SELECT DISTINCT 1,1,d.key,d.kind,d.id FROM recall_atoms f JOIN recall_chunk c ON c.rowid=f.rowid JOIN recall_doc d ON d.key=c.doc_key CROSS JOIN readiness r
-    WHERE r.ready=1 AND f.atoms MATCH ? AND d.root=? AND d.normalizer=?
-    AND CASE d.kind
-     WHEN 'note' THEN d.root=(SELECT value FROM index_meta WHERE key='root') AND EXISTS(SELECT 1 FROM notes WHERE path=d.id AND indexed_at=d.source_version)
-     WHEN 'memory' THEN EXISTS(SELECT 1 FROM personal_memory WHERE vault=d.root AND memory_id=d.id AND fingerprint=d.source_version)
-     WHEN 'activity' THEN EXISTS(SELECT 1 FROM shared_activity WHERE vault=d.root AND event_id=d.id AND fingerprint=d.source_version) ELSE 0 END`).all(normalizer,root,atoms.map(a=>'"'+a+'"').join(' OR '),root,normalizer);
+   if(!plan)return {status:'unsupported',candidates:[]};
+   const rows=db.prepare(plan.sql).all(...plan.bindings);
    const marker=rows.find(r=>r.marker===0);
    return marker.ready?{status:'ready',candidates:rows.filter(r=>r.marker===1)}:{status:'pending',candidates:[]};
   },
