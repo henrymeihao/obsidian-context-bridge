@@ -34,7 +34,10 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
   const focusTokens=o.focus?.flatMap(term=>candidateTerms({exact:[term.normalize('NFKC').toLowerCase()],expanded:[],groups:[],grams:[]}));
   const focus=(body:string,title:string)=>focusTokens?` AND EXISTS (SELECT 1 FROM json_each(?) WHERE ${match(body)} OR ${match(title)})`:'';
   const focusParams=focusTokens?[JSON.stringify(focusTokens)]:[];
-  const lexical=(body:string,title:string,summary?:string)=>`(SELECT COALESCE(SUM((CASE WHEN ${match(title)} THEN 4 ${summary?`WHEN ${match(summary)} THEN 2`:''} ELSE 1 END)*json_extract(value,'$.weight')),0) FROM json_each(?) WHERE ${match(body)} OR ${match(title)})`;
+  // Fold one row's text once per score evaluation, not once per token.
+  const lexical=(body:string,title:string,summary:string)=>`(WITH prepared_text AS MATERIALIZED (SELECT lower(${body}) AS body,lower(${title}) AS head,lower(${summary}) AS summary)
+    SELECT COALESCE(SUM((CASE WHEN ${match('prepared_text.head',true)} THEN 4 WHEN ${match('prepared_text.summary',true)} THEN 2 ELSE 1 END)*json_extract(value,'$.weight')),0)
+    FROM prepared_text CROSS JOIN json_each(?) WHERE ${match('prepared_text.body',true)} OR ${match('prepared_text.head',true)})`;
   const time=(column:string)=>`${column}>=? AND ${column}<=?`;
   const from=o.from?new Date(o.from).toISOString():'',to=o.to?new Date(o.to).toISOString():'9999';
   const current=o.mode==='current';
@@ -138,9 +141,10 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
       FROM json_each(?) v JOIN notes ON notes.path=json_extract(v.value,'$.path') AND notes.indexed_at=json_extract(v.value,'$.indexed_at')
       ), located AS MATERIALIZED (
       SELECT path,text,
-      COALESCE((SELECT location FROM (SELECT instr(lower(text),json_extract(value,'$.term')) AS location,
-        CASE WHEN instr(lower(normalized.path),json_extract(value,'$.term'))>0 THEN 1 ELSE 0 END AS in_title,
-        json_extract(value,'$.weight') AS weight,length(json_extract(value,'$.term')) AS size FROM json_each(?) WHERE instr(lower(text),json_extract(value,'$.term'))>0)
+      COALESCE((WITH folded_quote AS MATERIALIZED (SELECT lower(normalized.text) AS body,lower(normalized.path) AS head)
+        SELECT location FROM (SELECT instr(folded_quote.body,json_extract(value,'$.term')) AS location,
+        CASE WHEN instr(folded_quote.head,json_extract(value,'$.term'))>0 THEN 1 ELSE 0 END AS in_title,
+        json_extract(value,'$.weight') AS weight,length(json_extract(value,'$.term')) AS size FROM folded_quote CROSS JOIN json_each(?) WHERE instr(folded_quote.body,json_extract(value,'$.term'))>0)
         ORDER BY in_title DESC,weight DESC,size DESC LIMIT 1),1+length(text)-length(ltrim(text,char(10)||char(9)||' '))) AS pos
       FROM normalized)
       SELECT path,1+length(substr(text,1,pos-1))-length(replace(substr(text,1,pos-1),char(10),'')) AS line,
