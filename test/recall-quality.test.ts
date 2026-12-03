@@ -68,3 +68,18 @@ test('short English entities are bounded before candidate truncation, not only d
   assert.deepEqual((await recallMemory(f.env,{query:'test'})).matches.map(h=>h.id),['z-test.md']);
  }finally{f.sql.close();}
 });
+
+test('specific body evidence beats incidental AI title matches without fetching full note bodies',async()=>{
+ const f=setup();try{
+  const insert=f.sql.prepare('INSERT INTO notes VALUES(?,?,?,?,?,?,?,?)');
+  for(let i=0;i<12;i++){
+   const text='AI practice team results, broad industry commentary.';
+   insert.run(`research/AI-practice-team-results-${i}.md`,text,text.toLowerCase(),text.length,null,null,'2026-01-01','fixture');
+  }
+  const text='Engineering log\n'+'neutral material '.repeat(5000)+'\nSDD and Skill rollout produced reproducible team practice results.';
+  insert.run('work/engineering-log.md',text,text.toLowerCase(),text.length,null,null,'2026-01-01','fixture');
+  const r=await recallMemory(f.env,{query:'AI team practice: what results did SDD and Skill produce?',limit:5});
+  assert.ok(r.matches.some(h=>h.id==='work/engineering-log.md'));
+  assert.ok(r.matches.every(h=>h.summary.length<=1000));
+ }finally{f.sql.close();}
+});

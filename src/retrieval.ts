@@ -37,7 +37,7 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  const db=env.SEARCH_DB;if(!db)throw Error('Note full-text index is not configured.');
  const q=o.query,steps:Step[]=[],gaps:string[]=[];
  const verifications:{path:string;fetched_at:string;etag:string|null;startLine:number;endLine:number}[]=[];
- const explicitHistory=raw.mode==='timeline'||/为什么|当时|理由|判断|是否.*(?:还|需要)|还需要.*(?:人工|审查|复核)|人工.*(?:参与|复核|审查)|观点.*变化|怎么.*改变|should.*(?:human|review)|human.*review|why|used to/i.test(q);
+ const explicitHistory=raw.mode==='timeline'||/之前|以前|最初|当初|过去|为什么|当时|理由|判断|是否.*(?:还|需要)|还需要.*(?:人工|审查|复核)|人工.*(?:参与|复核|审查)|观点.*变化|怎么.*改变|should.*(?:human|review)|human.*review|why|used to|previously|originally/i.test(q);
  const annual=/(?:20\d{2}|今年|去年|年度|这一年|过去一年|近一年).*(?:变化|回顾|成长|总结)|annual|year.*(?:change|review)/i.test(q);
  const output=/素材|原话|写过|写(?:一篇|文章)|source material|quotes|writing/i.test(q);
  const status=/下一步|进展|做到哪|还(?:缺|没)|继续|接着|目前|现在|next step|status|resume work/i.test(q);

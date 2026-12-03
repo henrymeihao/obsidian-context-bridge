@@ -72,6 +72,15 @@ export function relevance(text:string,title:string,terms:ReturnType<typeof query
   return compileRelevance(terms)(text,title);
 }
 
+// Candidate-local rarity distinguishes specific evidence from repeated generic titles.
+// Notes supply SQL matched terms, not whole bodies; no additional database pass.
+export function evidenceRarity(terms:ReturnType<typeof queryTerms>,texts:string[]) {
+  const corpus=texts.map(normalizeRecallText);
+  const tokens=[...new Set([...terms.exact.filter(s=>/^[a-z0-9]+$/.test(s)),...terms.grams])];
+  const weights=tokens.map(term=>({term,weight:(/^[a-z0-9]+$/.test(term)?60:12)*Math.log((corpus.length+1)/(1+corpus.filter(text=>hasPhrase(text,term)).length))}));
+  return corpus.map(text=>weights.reduce((sum,t)=>sum+(hasPhrase(text,t.term)?t.weight:0),0));
+}
+
 // Build matchers once per request, not once per term, candidate and source line.
 export function compileRelevance(terms:ReturnType<typeof queryTerms>) {
   const matcher=(raw:string)=>{

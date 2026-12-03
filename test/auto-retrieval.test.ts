@@ -15,6 +15,20 @@ function localReader(f:ReturnType<typeof setup>){return (async(url:any,init?:Req
  return row?new Response(row.content,{headers:{etag:'fixture-live'}}):new Response(null,{status:404});
 }) as typeof fetch;}
 
+test('past-tense questions retain earlier task decisions without broadening explicit current mode',async()=>{
+ const f=setup();try{
+  const common={project:'portfolio-lab',project_name:'Portfolio Lab',task_id:'positioning',task_name:'Positioning',agent:'fixture',session_ref:'fixture',sources:['fixture'],evidence:'user_statement' as const};
+  await appendActivity(f.env,{...common,event_id:'positioning_old',occurred_at:'2026-01-01T00:00:00Z',kind:'decision',status:'completed',summary:'产品手册调整编排：先说明数据导入，再解释可选图表。'},f.fetcher);
+  await appendActivity(f.env,{...common,event_id:'positioning_new',occurred_at:'2026-02-01T00:00:00Z',kind:'progress',status:'completed',summary:'产品手册排版完成，下一步印刷。'},f.fetcher);
+  const query='以前修改产品手册，后来怎么调整编排？';
+  const history=await retrieveContext(f.env,{query,limit:5},noNetwork);
+  assert.equal(history.mode,'timeline');
+  assert.ok(history.matches.some(h=>h.id==='positioning_old'));
+  const current=await retrieveContext(f.env,{query,mode:'current',limit:5},noNetwork);
+  assert.ok(!current.matches.some(h=>h.id==='positioning_old'));
+ }finally{f.sql.close();}
+});
+
 test('question alone resolves an unseen project name and fetches actual current task corrections',async()=>{
  const f=setup();try{
   const common={project:'quartz-lab',project_name:'Quartz Lab',task_id:'measure',task_name:'Measurement',agent:'fixture',session_ref:'fixture',occurred_at:'2026-01-01T00:00:00Z',sources:['fixture'],evidence:'user_statement' as const};
