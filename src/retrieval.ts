@@ -14,6 +14,7 @@ type Step={route:string;query?:string;project?:string;path?:string;matches?:numb
 const aliases=[
  {when:/简历|履历|\bresume\b|\bcv\b/i,words:['简历','resume','cv']},
  {when:/投资|\binvest(?:ment)?\b/i,words:['投资','invest','investment']},
+ {when:/(?:量化|性能|项目).*(?:成果|结果|指标)|(?:成果|结果|指标).*(?:量化|性能|项目)|kooko/i,words:['简历','履历','月度回顾','resume']},
 ];
 const backup=/(?:^|\/)(?:work|backups?|[^/]*备份[^/]*)(?:\/|$)/i;
 const historical=/历史|归档|迁移|旧版|草案|draft/i;
@@ -36,12 +37,13 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  const db=env.SEARCH_DB;if(!db)throw Error('Note full-text index is not configured.');
  const q=o.query,steps:Step[]=[],gaps:string[]=[];
  const verifications:{path:string;fetched_at:string;etag:string|null;startLine:number;endLine:number}[]=[];
- const explicitHistory=raw.mode==='timeline'||/为什么|当时|理由|观点.*变化|怎么.*改变|why|used to/i.test(q);
+ const explicitHistory=raw.mode==='timeline'||/为什么|当时|理由|判断|是否.*(?:还|需要)|还需要.*(?:人工|审查|复核)|人工.*(?:参与|复核|审查)|观点.*变化|怎么.*改变|should.*(?:human|review)|human.*review|why|used to/i.test(q);
  const annual=/(?:20\d{2}|今年|去年|年度|这一年|过去一年|近一年).*(?:变化|回顾|成长|总结)|annual|year.*(?:change|review)/i.test(q);
  const output=/素材|原话|写过|写(?:一篇|文章)|source material|quotes|writing/i.test(q);
  const status=/下一步|进展|做到哪|还(?:缺|没)|继续|接着|目前|现在|next step|status|resume work/i.test(q);
- const source=/简历|履历|手册|宪法|投资.*(?:规则|纪律|原则)|\.md\b|\bresume\b|\bhandbook\b/i.test(q);
- let intent=annual?'retrospective':explicitHistory?'decision-history':output?'output-material':source?'current-source':status?'project-continuation':'discovery';
+ const preference=/偏好|喜欢|以后.*(?:规划|安排)|优先.*而不是|旅行.*(?:优先|规划)|what should you prioritize.*travel/i.test(q);
+ const source=/简历|履历|手册|宪法|投资.*(?:规则|纪律|原则)|量化.*(?:成果|结果|指标)|(?:成果|结果|指标).*量化|性能.*(?:成果|结果|指标)|(?:成果|结果|指标).*性能|kooko|\.md\b|\bresume\b|\bhandbook\b/i.test(q);
+ let intent=annual?'retrospective':explicitHistory?'decision-history':output?'output-material':source?'current-source':status?'project-continuation':preference?'preference-recall':'discovery';
  const effective:RecallOptions={...options,...(explicitHistory&&raw.mode===undefined&&!o.as_of?{mode:'timeline' as const}:{}),...((explicitHistory||annual)&&raw.detail===undefined?{detail:'context' as const}:{})};
  const baseline=await recallMemory(env,effective);steps.push({route:'lexical',query:q,matches:baseline.matches.length});
  const bundles:Hit[][]=[],live:Hit[]=[];
@@ -74,6 +76,10 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  }else if(explicitHistory&&raw.mode===undefined&&!o.as_of){
   // Preserve the original question and constraints, compare retained history with current heads.
   await follow({query:q,mode:'current'},'current-vs-history');
+ }else if(preference&&!o.types?.length){
+  // Preference questions should prefer the owner's explicitly captured preference memories,
+  // rather than broad diary/travel-plan notes that happen to share generic travel terms.
+  await follow({query:q,types:['preference']},'preference-memory');
  }
  const historicalBoundary=!!o.as_of||!!o.to&&Date.parse(o.to)<Date.now();
  if(historicalBoundary)gaps.push('Current live source reads were skipped for a historical time boundary; historical source versions are not reconstructed.');
