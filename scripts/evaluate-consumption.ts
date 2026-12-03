@@ -1,70 +1,123 @@
-// Read-only, opt-in local corpus evaluation. Private cases/reports belong under ignored work/.
-import {readFile, readdir, stat, mkdir, writeFile} from 'node:fs/promises';
-import {resolve, relative, join} from 'node:path';
+import {readFile,readdir,mkdir,writeFile,realpath,stat} from 'node:fs/promises';
+import {resolve,relative,dirname,join} from 'node:path';
+import {DatabaseSync,type SQLInputValue} from 'node:sqlite';
 import {createHash} from 'node:crypto';
-import {fixture} from '../test/activity-fixture.js';
-import {recallMemory} from '../src/recall.js';
+import {execFileSync} from 'node:child_process';
+import {mock} from 'node:test';
+import {z} from 'zod';
 import {retrieveContext} from '../src/retrieval.js';
+import {safeParts} from '../src/read.js';
+import {type SearchEnv} from '../src/search.js';
+import {evaluationCases,evaluateQuestions,scoreCase,summarizeEvaluation,verifyExcerpt} from './recall-evaluation.js';
 
-const [vaultArg,casesArg,outArg]=process.argv.slice(2);
-if(!vaultArg||!casesArg||!outArg)throw new Error('Usage: tsx scripts/evaluate-consumption.ts VAULT CASES_JSON OUTPUT_JSON (private output under work/)');
-const vault=resolve(vaultArg),out=resolve(outArg);
-if(!relative(resolve('work'),out)||relative(resolve('work'),out).startsWith('..'))throw new Error('Output must be inside ignored work/');
-type Case={id:string;query:string;origin:string;expected:string[][];focus?:string[];probes?:{query:string;focus?:string[]}[]};
-type Run={variant:string;coverage:number;provenance:boolean;ms:number;candidate_truncated:boolean;routing?:unknown;hits:{path:string;line:number;score:number;excerpt:string}[]};
-const cases=JSON.parse(await readFile(resolve(casesArg),'utf8')) as Case[];
-if(!cases.length||cases.some(c=>!c.id||!c.query||!c.origin||!c.expected.length||c.expected.some(g=>!g.length)))throw new Error('Cases require id, query, origin and nonempty expected evidence groups');
-const f=fixture(),manifest:{path:string;sha256:string}[]=[];
-async function walk(dir:string){for(const entry of await readdir(dir,{withFileTypes:true})){
- if(entry.name.startsWith('.'))continue;
- const path=join(dir,entry.name);
- if(entry.isDirectory())await walk(path);
- else if(entry.isFile()&&entry.name.endsWith('.md')){
-  const rel=relative(vault,path).replaceAll('\\','/'),text=await readFile(path,'utf8'),s=await stat(path);
-  manifest.push({path:rel,sha256:createHash('sha256').update(text).digest('hex')});
-  f.sql.prepare('INSERT INTO notes VALUES(?,?,?,?,?,?,?,?)').run(rel,text,text.toLowerCase(),Buffer.byteLength(text),s.mtime.toISOString(),null,new Date().toISOString(),'local');
- }
-}}
+const args=process.argv.slice(2);
+const option=(key:string)=>{const index=args.indexOf(key);return index<0?undefined:args[index+1];};
+const casesArg=option('--cases'),outArg=option('--out'),snapshotArg=option('--snapshot'),responsesArg=option('--responses'),clockArg=option('--clock');
+const minimumArg=option('--min-coverage'),baselineArg=option('--baseline-report');
+const minimum=minimumArg===undefined?undefined:z.coerce.number().min(0).max(1).parse(minimumArg);
+if(!casesArg||!outArg||!!snapshotArg===!!responsesArg)throw Error('Usage: evaluate-consumption.ts --cases PRIVATE_JSON --out work/REPORT_JSON (--snapshot SQLITE --clock ISO | --responses PRIVATE_JSON)');
+const out=resolve(outArg),privateRoot=resolve('work');
+const inside=(root:string,path:string)=>{const rel=relative(root,path);return !!rel&&!rel.startsWith('..')&&!rel.startsWith('/');};
+if(!inside(privateRoot,out))throw Error('Reports must stay inside ignored work/');
+await mkdir(dirname(out),{recursive:true});
+if(!inside(await realpath(privateRoot),join(await realpath(dirname(out)),out.split(/[\\/]/).at(-1)!)))throw Error('Report parent escapes work/');
+try{const existing=await stat(out);if(existing.isFile())throw Error('Report already exists; use a new output path');}catch(error){if(!(error instanceof Error&&'code' in error&&error.code==='ENOENT'))throw error;}
+const hash=(bytes:string|Uint8Array)=>createHash('sha256').update(bytes).digest('hex');
+const casesBytes=await readFile(resolve(casesArg)),questions=evaluationCases.parse(JSON.parse(casesBytes.toString('utf8')));
+const evidenceText=z.object({content:z.string()});
+let db:DatabaseSync|undefined;
 try{
- await walk(vault);f.sql.prepare("INSERT INTO index_meta VALUES('root','fixture')").run();
- const known=new Set(manifest.map(m=>m.path));
- for(const c of cases)for(const group of c.expected)for(const path of group)if(!known.has(path))throw new Error(`Missing expected source: ${path}`);
- const results:(Case&{runs:Run[]})[]=[];
- for(const c of cases){const runs:Run[]=[];
-  for(const [variant,extra] of [['unfocused',{}],['focused',{focus:c.focus}]] as const){
-   const start=performance.now(),r=await recallMemory(f.env,{query:c.query,limit:5,...extra});
-   const paths=r.matches.map(h=>h.source.path),coverage=c.expected.filter(group=>group.some(p=>paths.includes(p))).length/c.expected.length;
-   const provenance=r.matches.every(h=>{const row=f.sql.prepare('SELECT content FROM notes WHERE path=?').get(h.source.path) as {content:string};return !!h.summary&&row.content.replace(/\r\n?/g,'\n').split('\n')[h.source.startLine-1]?.includes(h.summary);});
-   runs.push({variant,coverage,provenance,ms:Math.round(performance.now()-start),candidate_truncated:r.candidate_truncated,hits:r.matches.map(h=>({path:h.source.path,line:h.source.startLine,score:h.score,excerpt:h.summary}))});
+ let rows,sourceIdentity:string,sourceBasis:string,clock:string|null=null;
+ if(responsesArg){
+  const bytes=await readFile(resolve(responsesArg));
+  const records=z.array(z.object({id:z.string(),attempt:z.discriminatedUnion('status',[
+   z.object({status:z.literal('returned'),result:z.unknown()}),z.object({status:z.literal('error'),message:z.string()}),
+  ])})).refine(v=>new Set(v.map(r=>r.id)).size===v.length,'Duplicate response IDs').parse(JSON.parse(bytes.toString('utf8')));
+  const known=new Set(questions.map(q=>q.id));if(records.some(r=>!known.has(r.id)))throw Error('Response ID absent from suite');
+  const byId=new Map(records.map(r=>[r.id,r.attempt]));
+  rows=questions.map(q=>scoreCase(q,byId.get(q.id)??{status:'error',message:'No invocation recorded'}));
+  sourceIdentity=hash(bytes);sourceBasis='recorded responses, live corpus not frozen; source provenance unverified';
+ }else{
+  if(!snapshotArg||!clockArg)throw Error('Snapshot mode requires --clock ISO');
+  clock=z.string().datetime({offset:true}).parse(clockArg);
+  const path=await realpath(resolve(snapshotArg));
+  for(const suffix of ['-wal','-journal']){
+   try{if((await stat(path+suffix)).size>0)throw Error('Snapshot has a pending journal; finalize the offline copy first');}
+   catch(error){if(!(error instanceof Error&&'code' in error&&error.code==='ENOENT'))throw error;}
   }
-  if(c.probes?.length){
-   const start=performance.now(),bundles=[];let truncated=false;
-   for(const probe of c.probes){const r=await recallMemory(f.env,{...probe,limit:5});bundles.push(r.matches);truncated ||= r.candidate_truncated;}
-   // Round-robin across independently motivated questions; do not score using expected paths.
-   const seen=new Set<string>(),hits=[];
-   for(let rank=0;rank<5;rank++)for(const bundle of bundles){const h=bundle[rank];if(h&&!seen.has(h.id)){seen.add(h.id);hits.push(h);}}
-   const selected=hits.slice(0,5),paths=selected.map(h=>h.source.path);
-   runs.push({variant:'planned',coverage:c.expected.filter(g=>g.some(p=>paths.includes(p))).length/c.expected.length,
-    provenance:selected.every(h=>{const row=f.sql.prepare('SELECT content FROM notes WHERE path=?').get(h.source.path) as {content:string};return !!h.summary&&row.content.replace(/\r\n?/g,'\n').split('\n')[h.source.startLine-1]?.includes(h.summary);}),ms:Math.round(performance.now()-start),candidate_truncated:truncated,hits:selected.map(h=>({path:h.source.path,line:h.source.startLine,score:h.score,excerpt:h.summary}))});
-  }else runs.push({...runs[1],variant:'planned'});
-  {
-   const start=performance.now();
-   const reader=(async(url:any,init?:RequestInit)=>{
-    if(new URL(url).origin!=='https://dav.jianguoyun.com'||(init?.method&&init.method!=='GET'))throw Error('Only isolated fixture GET is permitted');
-    const path=decodeURIComponent(new URL(url).pathname).replace('/dav/fixture/','');
-    const row=f.sql.prepare('SELECT content FROM notes WHERE path=?').get(path) as {content:string}|undefined;
-    return row?new Response(row.content,{headers:{etag:'local-snapshot'}}):new Response(null,{status:404});
-   }) as typeof fetch;
-   // No per-case focus, probes or expected paths are supplied to the automatic router.
-   const r=await retrieveContext(f.env,{query:c.query,limit:5},reader),paths=r.matches.map(h=>h.source.path);
-   runs.push({variant:'automatic',coverage:c.expected.filter(g=>g.some(p=>paths.includes(p))).length/c.expected.length,
-    provenance:r.matches.every(h=>{const row=f.sql.prepare('SELECT content FROM notes WHERE path=?').get(h.source.path) as {content:string};const lines=row.content.replace(/\r\n?/g,'\n').split('\n');const original=lines.slice(h.source.startLine-1,h.source.endLine).join('\n')+(lines.length>h.source.endLine?'\n':'');return !!h.summary&&original.includes(h.summary);}),
-    ms:Math.round(performance.now()-start),candidate_truncated:r.candidate_truncated,routing:r.routing,hits:r.matches.map(h=>({path:h.source.path,line:h.source.startLine,score:h.score,excerpt:h.summary}))});
-  }
-  results.push({...c,runs});
+  const bytes=await readFile(path);sourceIdentity=hash(bytes);
+  db=new DatabaseSync(path,{readOnly:true});db.exec('PRAGMA query_only=ON');
+  for(const table of ['notes','index_meta','personal_memory','shared_activity','memory_views'])db.prepare(`SELECT * FROM ${table} LIMIT 0`).all();
+  const root=z.object({value:z.string().min(1)}).parse(db.prepare("SELECT value FROM index_meta WHERE key='root'").get()).value;
+  safeParts(root);
+  const sql=db;
+  const adapter={prepare(query:string){
+   const statement=sql.prepare(query);let values:SQLInputValue[]=[];
+   const bound={bind(...inputs:SQLInputValue[]){values=inputs;return bound;},
+    async all(){return {results:statement.all(...values)};},
+    async first(column?:string){const row=statement.get(...values);return column?row?.[column]??null:row??null;},
+    async run(){throw Error('Evaluation is read-only');}};
+   return bound;
+  }};
+  // This boundary exposes only the D1 operations used by the real read path.
+  const env:SearchEnv={ACCESS_MODE:'vault',WEBDAV_ROOT:root,ALLOWED_NOTES:'',WEBDAV_USERNAME:'offline-evaluation',WEBDAV_PASSWORD:'offline-evaluation',SEARCH_DB:adapter as unknown as D1Database};
+  const captured=!!sql.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='eval_sources'").get();
+  if(captured)sql.prepare('SELECT path,content,basis,etag FROM eval_sources LIMIT 0').all();
+  sourceBasis=captured?'captured-vault source table plus indexed excerpts':'indexed-snapshot sources; not independent live originals';
+  const getText=(path:string,live:boolean)=>{
+   const row=live&&captured?sql.prepare("SELECT content FROM eval_sources WHERE path=? AND basis='captured-vault'").get(path):sql.prepare('SELECT content FROM notes WHERE path=?').get(path);
+   return row?evidenceText.parse(row).content:undefined;
+  };
+  const reader:typeof fetch=async(input,init)=>{
+   const url=new URL(input instanceof Request?input.url:String(input)),prefix='/dav/'+root.split('/').map(encodeURIComponent).join('/')+'/';
+   if(url.origin!=='https://dav.jianguoyun.com'||!url.pathname.startsWith(prefix)||url.search||url.hash||(init?.method&&init.method!=='GET'))throw Error('Unexpected offline source request');
+   const path=decodeURIComponent(url.pathname.slice(prefix.length));safeParts(path);
+   const text=getText(path,true);return text===undefined?new Response(null,{status:404}):new Response(text,{headers:{etag:'offline-snapshot'}});
+  };
+  const originalFetch=globalThis.fetch;
+  globalThis.fetch=async()=>{throw Error('Network is disabled during snapshot evaluation');};
+  mock.timers.enable({apis:['Date'],now:Date.parse(clock)});
+  try{
+   if(Date.now()!==Date.parse(clock)||new Date().toISOString()!==new Date(clock).toISOString())throw Error('Evaluation clock was not frozen');
+   rows=await evaluateQuestions(questions,request=>retrieveContext(env,request,reader),(hit,result)=>{
+    if(hit.vault_synced===false)return 'unverified';
+    const live=!!result.source_verifications?.some(v=>v.path===hit.source.path),text=getText(hit.source.path,live);
+    if(text===undefined)return 'unverified';
+    if(!verifyExcerpt(text,hit))return 'invalid';
+    if(hit.context){
+     if(!hit.context_source)return 'invalid';
+     const contextText=getText(hit.context_source.path,false);
+     if(contextText===undefined)return 'unverified';
+     if(!verifyExcerpt(contextText,{...hit,summary:hit.context,source:hit.context_source}))return 'invalid';
+    }
+    return 'verified';
+   });
+  }finally{mock.timers.reset();globalThis.fetch=originalFetch;}
+  if(hash(await readFile(path))!==sourceIdentity)throw Error('Input snapshot changed during evaluation');
  }
- const metrics=['unfocused','focused','planned','automatic'].map(variant=>{const rows=results.map(c=>c.runs.find(r=>r.variant===variant)!);return {variant,evidenceCoverageAt5:rows.reduce((s,r)=>s+r.coverage,0)/rows.length,fullyCovered:rows.filter(r=>r.coverage===1).length,cases:rows.length,provenance:rows.every(r=>r.provenance)};});
- await mkdir(resolve(out,'..'),{recursive:true});
- await writeFile(out,JSON.stringify({scope:'Local Markdown snapshot only, not production D1 Memory/Activity or implicit client behavior. Curated evidence coverage is not answer accuracy. Focus is supplied by the case author, not automatically inferred. No production writes.',manifest,results,metrics},null,2));
- console.log(JSON.stringify({notes:manifest.length,metrics,out}));
-}finally{f.sql.close();}
+ const sources=(await readdir(resolve('src'))).filter(name=>name.endsWith('.ts')).sort();
+ const codeIdentity=hash((await Promise.all(sources.map(async name=>name+'\0'+await readFile(resolve('src',name),'utf8')))).join('\0'));
+ const evaluatorIdentity=hash(await readFile(new URL('./recall-evaluation.ts',import.meta.url),'utf8')+await readFile(new URL('./evaluate-consumption.ts',import.meta.url),'utf8'));
+ const identity={protocol:'evidence-groups-at5-v1',casesSha256:hash(casesBytes),sourceSha256:sourceIdentity,clock,sourceBasis,evaluatorSha256:evaluatorIdentity,
+  codeSha256:codeIdentity,gitCommit:execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),dirty:!!execFileSync('git',['status','--porcelain'],{encoding:'utf8'}).trim(),node:process.version};
+ const pairingKey=hash(JSON.stringify([identity.protocol,identity.casesSha256,identity.sourceSha256,identity.clock,identity.sourceBasis,identity.evaluatorSha256]));
+ const metrics=summarizeEvaluation(rows);
+ const reasons:string[]=[],regressions:string[]=[];
+ if(metrics.errors)reasons.push('Invocation errors remain');
+ if(metrics.provenanceInvalid)reasons.push('Source excerpts do not match');
+ if(minimum!==undefined&&metrics.evidenceCoverageAt5<minimum)reasons.push('Coverage is below the requested minimum');
+ if(baselineArg){
+  const baseline=z.object({pairingKey:z.string(),rows:z.array(z.object({id:z.string(),coverageAt5:z.number().min(0).max(1)}))}).parse(JSON.parse(await readFile(resolve(baselineArg),'utf8')));
+  if(!snapshotArg||baseline.pairingKey!==pairingKey)reasons.push('Baseline and candidate are not a matching frozen evaluation');
+  else{
+   const before=new Map(baseline.rows.map(r=>[r.id,r.coverageAt5]));
+   if(before.size!==rows.length||rows.some(r=>!before.has(r.id)))reasons.push('Baseline case IDs differ');
+   else for(const row of rows)if(row.coverageAt5<before.get(row.id)!)regressions.push(row.id);
+   if(regressions.length)reasons.push('At least one case regressed');
+  }
+ }
+ const gate={mode:baselineArg?'paired':minimum!==undefined?'threshold':'diagnostic',passed:!reasons.length,reasons,regressions};
+ await writeFile(out,JSON.stringify({scope:'Private development/regression evidence retrieval, not answer accuracy or production performance.',identity,pairingKey,semanticResultSha256:hash(JSON.stringify(rows)),metrics,gate,rows},null,2),{flag:'wx',mode:0o600});
+ console.log(JSON.stringify({metrics,gate,pairingKey,out}));
+ if(!gate.passed)process.exitCode=1;
+}finally{db?.close();}

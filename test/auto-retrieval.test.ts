@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {fixture} from './activity-fixture.js';
-import {retrieveContext} from '../src/retrieval.js';
+import {retrieveContext,type RetrievalOptions} from '../src/retrieval.js';
 import {captureMemory,MEMORY_SCOPE} from '../src/memory.js';
 import {appendActivity} from '../src/activity.js';
 
@@ -159,5 +159,33 @@ test('future travel-planning preference questions prioritize captured preference
   assert.equal(r.routing.intent,'preference-recall');
   assert.ok(r.routing.steps.some(s=>s.route==='preference-memory'));
   assert.ok(r.matches.some(h=>h.id==='travel_quality'));
+ }finally{f.sql.close();}
+});
+
+test('named project status cues do not replace the current performance source intent',async()=>{
+ const f=setup();try{
+  await appendActivity(f.env,{project:'quartz-lab',project_name:'Quartz Lab',task_id:'measure',task_name:'Measurement',agent:'fixture',session_ref:'fixture',occurred_at:'2026-01-01T00:00:00Z',sources:['fixture'],evidence:'user_statement',event_id:'quartz_measure_plan',kind:'progress',status:'in_progress',summary:'Quartz Lab 目前计划积累量化结果，尚未完成。'},f.fetcher);
+  note(f,'职业/简历.md','Quartz Lab 已核实的量化结果。');
+  const r=await retrieveContext(f.env,{query:'Quartz Lab 目前有哪些量化结果？',limit:1},localReader(f));
+  assert.equal(r.routing.intent,'current-source');
+  assert.equal(r.matches[0]?.id,'职业/简历.md');
+  assert.ok(!('project_context' in r&&r.project_context));
+ }finally{f.sql.close();}
+});
+
+test('a named travel project does not displace captured preferences with task evidence',async()=>{
+ const f=setup();try{
+  await appendActivity(f.env,{project:'trip-lab',project_name:'Trip Lab',task_id:'plan',task_name:'Travel plan',agent:'fixture',session_ref:'fixture',occurred_at:'2026-01-01T00:00:00Z',sources:['fixture'],evidence:'user_statement',event_id:'trip_plan',kind:'progress',status:'in_progress',summary:'Trip Lab 旅行偏好规划：行程规划、旅行偏好安排。'},f.fetcher);
+  await captureMemory(f.env,{topic:'trip-lab',type:'preference',agent:'fixture',session_ref:'fixture',source_refs:['fixture'],evidence:'user_statement',stance:'confirmed',authorization_ref:'fixture',memory_id:'trip_preference',summary:'Trip Lab 旅行偏好：优先慢节奏。',occurred_at:'2026-01-01T00:00:00Z',valid_from:'2026-01-01T00:00:00Z'},[MEMORY_SCOPE],f.fetcher);
+  for(const query of ['Trip Lab 旅行偏好是什么？','Trip Lab 目前的旅行偏好是什么？']){
+   const r=await retrieveContext(f.env,{query,limit:1},noNetwork);
+   assert.equal(r.routing.intent,'preference-recall');
+   assert.equal(r.matches[0]?.id,'trip_preference');
+   assert.equal(r.matches[0]?.type,'preference');
+  }
+  for(const scope of [{types:['decision']},{focus:['unrelated']},{topics:['unrelated']},{as_of:'2025-01-01T00:00:00Z'}] satisfies Partial<RetrievalOptions>[]){
+   const r=await retrieveContext(f.env,{query:'Trip Lab 旅行偏好是什么？',...scope},noNetwork);
+   assert.equal(r.matches.length,0);
+  }
  }finally{f.sql.close();}
 });
