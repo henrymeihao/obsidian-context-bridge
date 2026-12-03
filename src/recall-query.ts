@@ -20,6 +20,7 @@ const concepts = [
   ['判断','judgment','judgement'],
 ] as const;
 const stopWords=new Set(['the','and','for','with','about','what','was','is','my','of','to','in','on','a','an']);
+const questionGrams=new Set(['我为','为什','什么','我之','之前','我以','以前','哪些','怎么','如何','是否','我的','我们','我对','有哪','目前','现在','这次','本次','实际','我觉','觉得','了哪']);
 const genericConcepts=new Set(['偏好','计划','决定','客户端','测试','记忆','项目']);
 const genericWords=new Set<string>(concepts.filter(g=>genericConcepts.has(g[0])).flat());
 function chineseNumber(s:string):number {
@@ -95,6 +96,7 @@ export function compileRelevance(terms:ReturnType<typeof queryTerms>) {
   const groups=terms.groups.map(g=>({generic:genericConcepts.has(g[0]),has:g.map(matcher)}));
   const stages=(s:string)=>[...s.matchAll(/\bphase (\d+)\b/g)].map(m=>m[1]);
   const requested=stages(terms.exact[0]||'');
+  const meaningfulGrams=terms.grams.filter(s=>!questionGrams.has(s));
   const normalized=(body:string,head:string)=>{
   const present=requested.length?stages(head+' '+body):[];
   if(requested.length&&present.length&&!requested.some(n=>present.includes(n)))return 0;
@@ -111,7 +113,8 @@ export function compileRelevance(terms:ReturnType<typeof queryTerms>) {
   }
   const grams=terms.grams.filter(w=>body.includes(w)||head.includes(w)).length;
   // "test" alone must not turn a specific question about an expired state into unrelated facts.
-  const enoughGrams=grams>0&&grams>=Math.min(2,terms.grams.length);
+  const meaningfulMatches=meaningfulGrams.filter(w=>body.includes(w)||head.includes(w)).length;
+  const enoughGrams=meaningfulMatches>0&&meaningfulMatches>=Math.min(2,meaningfulGrams.length);
   if(!specificExact&&!specificGroup&&matchedGroups<2&&!enoughGrams&&
     !genericWords.has(terms.exact[0]||''))return 0;
   // A short titled note should not lose to a diary containing more incidental query grams.

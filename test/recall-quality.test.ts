@@ -83,3 +83,12 @@ test('specific body evidence beats incidental AI title matches without fetching 
   assert.ok(r.matches.every(h=>h.summary.length<=1000));
  }finally{f.sql.close();}
 });
+
+test('rhetorical question fragments alone do not count as evidence for the requested subject',async()=>{
+ const f=setup();try{
+  const text='为什么';
+  f.sql.prepare('INSERT INTO notes VALUES(?,?,?,?,?,?,?,?)').run('noise/placeholder.md',text,text,text.length,null,null,'2026-01-01','fixture');
+  const r=await recallMemory(f.env,{query:'为什么我选择陶艺？',limit:5});
+  assert.equal(r.matches.length,0);
+ }finally{f.sql.close();}
+});
