@@ -231,3 +231,50 @@ test('annual dimension probes cannot discard evidence from the original question
   assert.ok(r.matches.some(h=>h.id==='recording_change'));assert.ok(r.routing.steps.filter(s=>s.query).length<=3);
  }finally{f.sql.close();}
 });
+
+test('owner choices prefer submitted decisions over generic question-shaped notes',async()=>{
+ const f=setup();try{
+  await appendActivity(f.env,{project:'storage-lab',project_name:'Storage Lab',task_id:'choice',task_name:'存储方案',agent:'fixture',session_ref:'fixture',sources:['fixture'],evidence:'user_statement',event_id:'storage_choice',occurred_at:'2026-01-01T00:00:00Z',kind:'decision',status:'completed',summary:'本次计划沿用旧存储，暂不换成新存储。'},f.fetcher);
+  for(let i=0;i<20;i++)note(f,`research/计划沿用旧存储还是换成新存储-${i}.md`,'计划沿用旧存储还是换成新存储？通用研究问题，未做选择。');
+  const query='我这次计划沿用旧存储，还是换成新存储？';
+  const r=await retrieveContext(f.env,{query,limit:5},localReader(f));
+  assert.equal(r.matches[0]?.id,'storage_choice');
+  assert.equal(r.mode,'current');
+  const scoped=await retrieveContext(f.env,{query,focus:['unrelated'],limit:5},noNetwork);
+  assert.equal(scoped.matches.length,0);
+ }finally{f.sql.close();}
+});
+
+test('release-verification questions retain event history instead of only the latest task state',async()=>{
+ const f=setup();try{
+  const common={project:'quartz-lab',project_name:'Quartz Lab',task_id:'release',task_name:'Release',agent:'fixture',session_ref:'fixture',sources:['fixture'],evidence:'observed_action' as const};
+  await appendActivity(f.env,{...common,event_id:'release_checked',occurred_at:'2026-01-01T00:00:00Z',kind:'result',status:'completed',summary:'Quartz Lab 上线验证：覆盖导入、导出两条路径，界面尚未验收。'},f.fetcher);
+  await appendActivity(f.env,{...common,event_id:'release_followup',occurred_at:'2026-02-01T00:00:00Z',kind:'progress',status:'in_progress',summary:'Quartz Lab 下一步准备新功能。'},f.fetcher);
+  for(const query of ['Quartz Lab 上线后，线上验证覆盖了哪些路径？','Quartz Lab 最近一次升级做了什么，哪些部分还没验证？']){
+   const history=await retrieveContext(f.env,{query,limit:5},noNetwork);
+   assert.equal(history.mode,'timeline');
+   assert.ok(history.matches.some(h=>h.id==='release_checked'));
+   const current=await retrieveContext(f.env,{query,mode:'current',limit:5},noNetwork);
+   assert.ok(!current.matches.some(h=>h.id==='release_checked'));
+  }
+ }finally{f.sql.close();}
+});
+
+test('historical event evidence outranks generic notes even without a project identifier',async()=>{
+ const f=setup();try{
+  await appendActivity(f.env,{project:'quartz-lab',project_name:'Quartz Lab',task_id:'rules',task_name:'个人规则升级',agent:'fixture',session_ref:'fixture',sources:['fixture'],evidence:'observed_action',event_id:'rules_checked',occurred_at:'2026-01-01T00:00:00Z',kind:'result',status:'completed',summary:'个人规则升级完成，检查通过；自然触发未验证。'},f.fetcher);
+  for(let i=0;i<20;i++)note(f,`research/个人规则最近一次升级检查验证-${i}.md`,'个人规则最近一次升级检查验证的通用教程。');
+  const r=await retrieveContext(f.env,{query:'个人规则最近一次升级做了什么，哪些部分还没验证？',limit:5},localReader(f));
+  assert.equal(r.matches[0]?.id,'rules_checked');
+ }finally{f.sql.close();}
+});
+
+test('event questions retain the relevant event set before filling remaining slots with notes',async()=>{
+ const f=setup();try{
+  for(const [id,path] of [['checked_a','导入'],['checked_b','导出'],['checked_c','搜索'],['checked_d','排序']])await appendActivity(f.env,{project:'quartz-lab',project_name:'Quartz Lab',task_id:id,task_name:'上线验证',agent:'fixture',session_ref:'fixture',sources:['fixture'],evidence:'observed_action',event_id:id,occurred_at:'2026-01-01T00:00:00Z',kind:'result',status:'completed',summary:`上线验证完成，覆盖实际${path}路径。`},f.fetcher);
+  for(let i=0;i<20;i++)note(f,`research/上线验证覆盖路径-${i}.md`,'上线后，验证覆盖了哪些路径？通用教程。');
+  const r=await retrieveContext(f.env,{query:'上线后，验证覆盖了哪些路径？',limit:5},localReader(f));
+  assert.equal(r.matches.filter(h=>h.kind==='activity').length,4);
+  assert.ok(r.matches.length<=5);
+ }finally{f.sql.close();}
+});
