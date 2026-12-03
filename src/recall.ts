@@ -39,7 +39,8 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
     SELECT COALESCE(SUM((CASE WHEN ${match('prepared_text.head',true)} THEN 4 WHEN ${match('prepared_text.summary',true)} THEN 2 ELSE 1 END)*json_extract(value,'$.weight')),0)
     FROM prepared_text CROSS JOIN json_each(?) WHERE ${match('prepared_text.body',true)} OR ${match('prepared_text.head',true)})`;
   const time=(column:string)=>`${column}>=? AND ${column}<=?`;
-  const from=o.from?new Date(o.from).toISOString():'',to=o.to?new Date(o.to).toISOString():'9999';
+  const from=o.from?new Date(o.from).toISOString():'';
+  const to=[o.to,o.as_of].filter((date):date is string=>typeof date==='string').map(date=>new Date(date).toISOString()).sort()[0]||'9999';
   const current=o.mode==='current';
   const memoryCurrent=`json_extract(m.payload,'$.valid_from')<=? AND (json_extract(m.payload,'$.valid_until') IS NULL OR json_extract(m.payload,'$.valid_until')>?) AND NOT EXISTS (SELECT 1 FROM personal_memory c WHERE c.vault=m.vault AND c.supersedes=m.memory_id AND json_extract(c.payload,'$.valid_from')<=?)`;
   stage='memory_sql';
