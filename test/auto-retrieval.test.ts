@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {fixture} from './activity-fixture.js';
-import {retrieveContext} from '../src/retrieval.js';
+import {retrieveContext,type RetrievalOptions} from '../src/retrieval.js';
 import {captureMemory,MEMORY_SCOPE} from '../src/memory.js';
 import {appendActivity} from '../src/activity.js';
 
@@ -124,5 +124,96 @@ test('current source questions outrank generic status cues and plans are not tre
   assert.equal(r.routing.intent,'current-source');
   assert.equal(r.matches[0].id,'职业/简历与月度回顾/2026-01-01.md');
   assert.ok(!r.routing.gaps.some(s=>s.includes('project ID')));
+ }finally{f.sql.close();}
+});
+
+test('review-judgment questions route to decision history instead of generic discovery',async()=>{
+ const f=setup();try{
+  const common={topic:'ai-cr',type:'decision' as const,agent:'fixture',session_ref:'fixture',source_refs:['fixture'],evidence:'user_statement' as const,stance:'confirmed' as const,authorization_ref:'fixture'};
+  await captureMemory(f.env,{...common,memory_id:'ai_cr_review_policy',summary:'AI CR 仍需要按风险分层保留人工审查。',context:'Claude Ship 将常规 PR 处理自动化，但高风险、核心状态机、计费和鉴权仍需人审。',occurred_at:'2026-01-01T00:00:00Z',valid_from:'2026-01-01T00:00:00Z'},[MEMORY_SCOPE],f.fetcher);
+  const r=await retrieveContext(f.env,{query:'研究 Claude Ship 之后，我对代码审查是否还需要人工参与有什么判断？'},noNetwork);
+  assert.equal(r.routing.intent,'decision-history');
+  assert.equal(r.mode,'timeline');
+  assert.ok(r.matches.some(h=>h.id==='ai_cr_review_policy'));
+  assert.ok(r.routing.steps.some(s=>s.route==='current-vs-history'));
+ }finally{f.sql.close();}
+});
+
+test('current Kooko performance outcomes route to the current resume rather than historical performance drafts',async()=>{
+ const f=setup();try{
+  note(f,'职业与工作/简历与月度回顾/2026-11-30.md','百度 Kooko 性能治理与用户体验：量化结果 29.3% 和 40.0%。');
+  note(f,'职业与工作/求职/历史轮次/性能优化.md','旧项目性能优化经历。');
+  const r=await retrieveContext(f.env,{query:'我在百度 Kooko 上做了哪些性能优化，当前有哪些量化结果？'},localReader(f));
+  assert.equal(r.routing.intent,'current-source');
+  assert.equal(r.matches[0]?.id,'职业与工作/简历与月度回顾/2026-11-30.md');
+  assert.ok('source_verifications' in r&&r.source_verifications.some(s=>s.path==='职业与工作/简历与月度回顾/2026-11-30.md'));
+ }finally{f.sql.close();}
+});
+
+test('future travel-planning preference questions prioritize captured preference memories',async()=>{
+ const f=setup();try{
+  const common={topic:'travel-planning',type:'preference' as const,agent:'fixture',session_ref:'fixture',source_refs:['fixture'],evidence:'user_statement' as const,stance:'confirmed' as const,authorization_ref:'fixture'};
+  await captureMemory(f.env,{...common,memory_id:'travel_quality',summary:'旅行规划优先保证体验和摄影质量，不追求打卡数量。',context:'以后旅行不要为了打卡数量赶行程。',occurred_at:'2026-01-01T00:00:00Z',valid_from:'2026-01-01T00:00:00Z'},[MEMORY_SCOPE],f.fetcher);
+  note(f,'travel/行程.md','旅行打卡行程和景点数量清单。');
+  const r=await retrieveContext(f.env,{query:'以后帮我规划旅行时，应该优先优化什么，而不是追求什么？'},noNetwork);
+  assert.equal(r.routing.intent,'preference-recall');
+  assert.ok(r.routing.steps.some(s=>s.route==='preference-memory'));
+  assert.ok(r.matches.some(h=>h.id==='travel_quality'));
+ }finally{f.sql.close();}
+});
+
+test('named project status cues do not replace the current performance source intent',async()=>{
+ const f=setup();try{
+  await appendActivity(f.env,{project:'quartz-lab',project_name:'Quartz Lab',task_id:'measure',task_name:'Measurement',agent:'fixture',session_ref:'fixture',occurred_at:'2026-01-01T00:00:00Z',sources:['fixture'],evidence:'user_statement',event_id:'quartz_measure_plan',kind:'progress',status:'in_progress',summary:'Quartz Lab 目前计划积累量化结果，尚未完成。'},f.fetcher);
+  note(f,'职业/简历.md','Quartz Lab 已核实的量化结果。');
+  const r=await retrieveContext(f.env,{query:'Quartz Lab 目前有哪些量化结果？',limit:1},localReader(f));
+  assert.equal(r.routing.intent,'current-source');
+  assert.equal(r.matches[0]?.id,'职业/简历.md');
+  assert.ok(!('project_context' in r&&r.project_context));
+ }finally{f.sql.close();}
+});
+
+test('a named travel project does not displace captured preferences with task evidence',async()=>{
+ const f=setup();try{
+  await appendActivity(f.env,{project:'trip-lab',project_name:'Trip Lab',task_id:'plan',task_name:'Travel plan',agent:'fixture',session_ref:'fixture',occurred_at:'2026-01-01T00:00:00Z',sources:['fixture'],evidence:'user_statement',event_id:'trip_plan',kind:'progress',status:'in_progress',summary:'Trip Lab 旅行偏好规划：行程规划、旅行偏好安排。'},f.fetcher);
+  await captureMemory(f.env,{topic:'trip-lab',type:'preference',agent:'fixture',session_ref:'fixture',source_refs:['fixture'],evidence:'user_statement',stance:'confirmed',authorization_ref:'fixture',memory_id:'trip_preference',summary:'Trip Lab 旅行偏好：优先慢节奏。',occurred_at:'2026-01-01T00:00:00Z',valid_from:'2026-01-01T00:00:00Z'},[MEMORY_SCOPE],f.fetcher);
+  for(const query of ['Trip Lab 旅行偏好是什么？','Trip Lab 目前的旅行偏好是什么？']){
+   const r=await retrieveContext(f.env,{query,limit:1},noNetwork);
+   assert.equal(r.routing.intent,'preference-recall');
+   assert.equal(r.matches[0]?.id,'trip_preference');
+   assert.equal(r.matches[0]?.type,'preference');
+  }
+  for(const scope of [{types:['decision']},{focus:['unrelated']},{topics:['unrelated']},{as_of:'2025-01-01T00:00:00Z'}] satisfies Partial<RetrievalOptions>[]){
+   const r=await retrieveContext(f.env,{query:'Trip Lab 旅行偏好是什么？',...scope},noNetwork);
+   assert.equal(r.matches.length,0);
+  }
+ }finally{f.sql.close();}
+});
+
+test('owner judgment retains captured memory when generic research dominates the lexical top five',async()=>{
+ const f=setup();try{
+  await captureMemory(f.env,{memory_id:'review_policy',topic:'review-policy',type:'working_state',summary:'代码审查保留人工参与，按风险分层。',agent:'fixture',session_ref:'fixture',source_refs:['fixture'],evidence:'user_statement',stance:'confirmed',authorization_ref:'fixture',occurred_at:'2026-01-01T00:00:00Z',valid_from:'2026-01-01T00:00:00Z'},[MEMORY_SCOPE],f.fetcher);
+  for(let i=0;i<4;i++)await captureMemory(f.env,{memory_id:`general_view_${i}`,topic:`ai-judgment-${i}`,type:'exploration',summary:'AI judgment: generic opinions about AI judgment and human choices.',agent:'fixture',session_ref:'fixture',source_refs:['fixture'],evidence:'user_statement',stance:'confirmed',authorization_ref:'fixture',occurred_at:'2026-01-01T00:00:00Z',valid_from:'2026-01-01T00:00:00Z'},[MEMORY_SCOPE],f.fetcher);
+  for(let i=0;i<30;i++)note(f,`research/代码审查人工参与判断-${i}.md`,'代码审查、人工参与和判断的通用研究，不是用户的立场。');
+  const r=await retrieveContext(f.env,{query:'我对代码审查保留人工参与有什么判断？',limit:5},localReader(f));
+  assert.equal(r.matches[0]?.id,'review_policy');assert.ok(r.matches.length<=5);
+ }finally{f.sql.close();}
+});
+
+test('project history keeps submitted decisions ahead of generic technical notes',async()=>{
+ const f=setup();try{
+  await appendActivity(f.env,{project:'quartz-lab',project_name:'Quartz Lab',task_id:'release',task_name:'Release decision',agent:'fixture',session_ref:'fixture',occurred_at:'2026-01-01T00:00:00Z',sources:['fixture'],evidence:'user_statement',event_id:'quartz_release',kind:'decision',status:'planned',summary:'Quartz Lab 当时推迟部署，因为安全验收尚未完成。'},f.fetcher);
+  for(let i=0;i<30;i++)note(f,`research/Quartz-Lab-当时推迟部署-${i}.md`,'Quartz Lab 当时推迟部署的通用技术分析，不是项目的决策记录。');
+  const r=await retrieveContext(f.env,{query:'Quartz Lab 当时为什么推迟部署？',limit:5},localReader(f));
+  assert.equal(r.matches[0]?.id,'quartz_release');assert.ok(r.matches.length<=5);
+ }finally{f.sql.close();}
+});
+
+test('annual dimension probes cannot discard evidence from the original question',async()=>{
+ const f=setup();try{
+  await captureMemory(f.env,{memory_id:'recording_change',topic:'recording-method',type:'exploration',summary:'个人记录方式发生变化：从零散片段转向连续上下文。',agent:'fixture',session_ref:'fixture',source_refs:['fixture'],evidence:'user_statement',stance:'confirmed',authorization_ref:'fixture',occurred_at:'2026-01-01T00:00:00Z',valid_from:'2026-01-01T00:00:00Z'},[MEMORY_SCOPE],f.fetcher);
+  note(f,'职业/简历.md','职业工作简历成果。');note(f,'生活/旅行.md','生活旅行创作选择决定。');note(f,'noise/2026.md','2026 年变化。');
+  const r=await retrieveContext(f.env,{query:'2026 年我的个人记录方式发生了什么变化？'},localReader(f));
+  assert.ok(r.matches.some(h=>h.id==='recording_change'));assert.ok(r.routing.steps.filter(s=>s.query).length<=3);
  }finally{f.sql.close();}
 });

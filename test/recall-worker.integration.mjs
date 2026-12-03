@@ -45,7 +45,7 @@ test('workerd/D1 executes bilingual candidate SQL and reads verified memory with
 test('workerd/D1 handles long-tail excerpts and bounded natural-query candidates with no network',async()=>{
  const {outputFiles}=await build({stdin:{contents:`
  import {recallMemory} from './src/recall.ts';
- export default {async fetch(request,env){const phases=[];const result=await recallMemory(env,await request.json(),e=>phases.push(e));return Response.json({result,phases});}};
+ export default {async fetch(request,env){const phases=[];const result=await recallMemory(env,await request.json(),{observe:e=>phases.push(e)});return Response.json({result,phases});}};
  `,resolveDir:fileURLToPath(new URL('..',import.meta.url))},bundle:true,format:'esm',platform:'browser',target:'es2022',write:false});
  const mf=new Miniflare(convertV4MiniflareOptions({modules:true,script:outputFiles[0].text,compatibilityDate:'2026-11-01',d1Databases:{SEARCH_DB:'bounded-recall'},bindings:{ACCESS_MODE:'vault',WEBDAV_ROOT:'fixture',ALLOWED_NOTES:''},outboundService:()=>{throw Error('No network allowed');}}));
  try{

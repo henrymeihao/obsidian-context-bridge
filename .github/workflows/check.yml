@@ -17,6 +17,7 @@ jobs:
           cache: npm
       - run: npm ci --ignore-scripts
       - run: npm run check
+      - run: npm run check:eval
       - run: npm test
       - run: node scripts/privacy-scan.mjs --history
       - run: npm audit --audit-level=high

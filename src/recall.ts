@@ -13,7 +13,9 @@ import {queryTerms,compileRelevance,candidateTerms,normalizeRecallText} from './
 export const recallLimits={candidatesPerStore:64,noteCandidates:64,sqlTokens:128,candidateTokenBudget:2048,notePreviewChars:512,excerptChars:1000} as const;
 // Opt-in local instrumentation only. No queries, paths, content, credentials or automatic logs.
 export type RecallDiagnostic={stage:string;wallMs:number;count:number};
-export async function recallMemory(env:SearchEnv,raw:RecallOptions,observe?:(event:RecallDiagnostic)=>void) {
+export type RecallExecution={observe?:(event:RecallDiagnostic)=>void;retainCandidates?:true};
+export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:RecallExecution={}) {
+  const observe=execution.observe;
   let checkpoint=observe?performance.now():0;
   const mark=(stage:string,count:number)=>{if(observe){const now=performance.now();observe({stage,wallMs:now-checkpoint,count});checkpoint=now;}};
   const o=recallSchema.parse(raw),db=memoryDB(env),terms=queryTerms(o.query),at=new Date(o.as_of||Date.now()).toISOString();
@@ -92,8 +94,8 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,observe?:(eve
   // may share a summary while retaining different situations or revisions.
   const unique=hits.filter(h=>{const key=JSON.stringify(h.kind==='memory'?[h.kind,h.id]:[h.kind,h.topic,h.summary]);if(seen.has(key))return false;seen.add(key);return true;});
   mark('sort_dedup',unique.length);
-  // Fetch a single attributable line only for emitted notes. No whole-note transfer or per-line reranking.
-  const selected=unique.slice(0,o.limit),paths=selected.filter(h=>h.kind==='note').map(h=>h.id);
+  // Fetch a single attributable line for selected notes, never whole bodies.
+  const selected=execution.retainCandidates?unique:unique.slice(0,o.limit),paths=selected.filter(h=>h.kind==='note').map(h=>h.id);
   let sourceChanged=false;
   if(paths.length){
     const versions=selected.filter(h=>h.kind==='note').map(h=>({path:h.id,indexed_at:h.indexed_at}));

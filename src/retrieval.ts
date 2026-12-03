@@ -1,5 +1,5 @@
 import {z} from 'zod';
-import {recallMemory,recallSchema,type RecallOptions} from './recall.js';
+import {recallMemory,recallSchema,type RecallOptions,type RecallExecution} from './recall.js';
 import {getActivityContext} from './activity.js';
 import {readNote,safeParts} from './read.js';
 import {indexStatus,type SearchEnv} from './search.js';
@@ -14,6 +14,7 @@ type Step={route:string;query?:string;project?:string;path?:string;matches?:numb
 const aliases=[
  {when:/简历|履历|\bresume\b|\bcv\b/i,words:['简历','resume','cv']},
  {when:/投资|\binvest(?:ment)?\b/i,words:['投资','invest','investment']},
+ {when:/(?:量化|性能|项目).*(?:成果|结果|指标)|(?:成果|结果|指标).*(?:量化|性能|项目)|kooko/i,words:['简历','履历','月度回顾','resume']},
 ];
 const backup=/(?:^|\/)(?:work|backups?|[^/]*备份[^/]*)(?:\/|$)/i;
 const historical=/历史|归档|迁移|旧版|草案|draft/i;
@@ -36,14 +37,17 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  const db=env.SEARCH_DB;if(!db)throw Error('Note full-text index is not configured.');
  const q=o.query,steps:Step[]=[],gaps:string[]=[];
  const verifications:{path:string;fetched_at:string;etag:string|null;startLine:number;endLine:number}[]=[];
- const explicitHistory=raw.mode==='timeline'||/为什么|当时|理由|观点.*变化|怎么.*改变|why|used to/i.test(q);
+ const explicitHistory=raw.mode==='timeline'||/为什么|当时|理由|判断|是否.*(?:还|需要)|还需要.*(?:人工|审查|复核)|人工.*(?:参与|复核|审查)|观点.*变化|怎么.*改变|should.*(?:human|review)|human.*review|why|used to/i.test(q);
  const annual=/(?:20\d{2}|今年|去年|年度|这一年|过去一年|近一年).*(?:变化|回顾|成长|总结)|annual|year.*(?:change|review)/i.test(q);
  const output=/素材|原话|写过|写(?:一篇|文章)|source material|quotes|writing/i.test(q);
  const status=/下一步|进展|做到哪|还(?:缺|没)|继续|接着|目前|现在|next step|status|resume work/i.test(q);
- const source=/简历|履历|手册|宪法|投资.*(?:规则|纪律|原则)|\.md\b|\bresume\b|\bhandbook\b/i.test(q);
- let intent=annual?'retrospective':explicitHistory?'decision-history':output?'output-material':source?'current-source':status?'project-continuation':'discovery';
+ const preference=/偏好|喜欢|以后.*(?:规划|安排)|优先.*而不是|旅行.*(?:优先|规划)|what should you prioritize.*travel/i.test(q);
+ const source=/简历|履历|手册|宪法|投资.*(?:规则|纪律|原则)|量化.*(?:成果|结果|指标)|(?:成果|结果|指标).*量化|性能.*(?:成果|结果|指标)|(?:成果|结果|指标).*性能|kooko|\.md\b|\bresume\b|\bhandbook\b/i.test(q);
+ const intent=annual?'retrospective':explicitHistory?'decision-history':output?'output-material':source?'current-source':preference?'preference-recall':status?'project-continuation':'discovery';
  const effective:RecallOptions={...options,...(explicitHistory&&raw.mode===undefined&&!o.as_of?{mode:'timeline' as const}:{}),...((explicitHistory||annual)&&raw.detail===undefined?{detail:'context' as const}:{})};
- const baseline=await recallMemory(env,effective);steps.push({route:'lexical',query:q,matches:baseline.matches.length});
+ // Select evidence lanes from a bounded pool, then apply the caller's final limit.
+ const candidateExecution:RecallExecution={retainCandidates:true};
+ const baseline=await recallMemory(env,effective,candidateExecution);steps.push({route:'lexical',query:q,matches:baseline.matches.length});
  const bundles:Hit[][]=[],live:Hit[]=[];
  let anyTruncated=baseline.candidate_truncated;
  let activity:Awaited<ReturnType<typeof getActivityContext>>|undefined;
@@ -54,12 +58,12 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  const eligible=named.filter(p=>!o.topics?.length||o.topics.includes(p.project));
  if(named.length>1)gaps.push('Multiple projects were named; no single current project was silently selected.');
  const follow=async(probe:RecallOptions,route:string)=>{
-  const r=await recallMemory(env,{...effective,...probe,limit:o.limit});
+  const r=await recallMemory(env,{...effective,...probe,limit:o.limit},candidateExecution);
   bundles.push(r.matches);anyTruncated ||= r.candidate_truncated;steps.push({route,query:probe.query,matches:r.matches.length});return r;
  };
  // An explicit focus/type/topic/time scope is never broadened by a route.
- if(eligible.length===1&&!o.types?.length&&!annual){
-  const project=eligible[0];if(status&&!explicitHistory)intent='project-continuation';
+ if(eligible.length===1&&!o.types?.length&&!annual&&intent!=='preference-recall'){
+  const project=eligible[0];
   await follow({query:q,focus:o.focus||focusFor(project)},'project-entity');
   if(intent==='project-continuation'&&!o.focus?.length&&!o.from&&!o.to&&!o.as_of&&(o.mode??'current')==='current'){
    activity=await getActivityContext(env,{project:project.project,days:90,limit:6});
@@ -74,6 +78,10 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  }else if(explicitHistory&&raw.mode===undefined&&!o.as_of){
   // Preserve the original question and constraints, compare retained history with current heads.
   await follow({query:q,mode:'current'},'current-vs-history');
+ }else if(intent==='preference-recall'&&!o.types?.length){
+  // Preference questions should prefer the owner's explicitly captured preference memories,
+  // rather than broad diary/travel-plan notes that happen to share generic travel terms.
+  await follow({query:q,types:['preference']},'preference-memory');
  }
  const historicalBoundary=!!o.as_of||!!o.to&&Date.parse(o.to)<Date.now();
  if(historicalBoundary)gaps.push('Current live source reads were skipped for a historical time boundary; historical source versions are not reconstructed.');
@@ -125,8 +133,18 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  }
  // Rank fusion is lane-aware: verified current entries lead source questions;
  // focused project evidence leads project questions; broad discovery is a fallback.
- const supporting=explicitHistory?[baseline.matches,...bundles]:bundles.some(b=>b.length)?bundles:[baseline.matches];
- const lanes=intent==='current-source'||intent==='output-material'||(intent==='project-continuation'&&!eligible.length)?[live,...supporting]:[...supporting,live];
+ const supporting=explicitHistory||annual?[baseline.matches,...bundles]:bundles.some(b=>b.length)?bundles:[baseline.matches];
+ const ownerJudgment=/我.*(?:判断|观点|看法|认为|重视|强调|取舍)|我的.*(?:原则|观点|立场)|为什么我|为何我/i.test(q);
+ const preferredKind=intent==='retrospective'||intent==='decision-history'&&ownerJudgment?'memory':intent==='decision-history'&&eligible.length===1?'activity':null;
+ const preferred:Hit[]=[],preferredIds=new Set<string>();
+ for(const hit of supporting.flat())if(hit.kind===preferredKind&&['user_statement','observed_action'].includes(hit.evidence)&&!preferredIds.has(hit.id)){
+  preferredIds.add(hit.id);preferred.push(hit);
+ }
+ const preferredText=preferred.map(h=>normalizeRecallText(h.summary+' '+(h.context||'')+' '+h.topic));
+ const evidenceGrams=queryTerms(q).grams.map(term=>({term,weight:100/(1+preferredText.filter(text=>text.includes(term)).length)}));
+ const preferredLane=preferred.map((hit,index)=>({hit,rank:evidenceGrams.reduce((sum,g)=>sum+(preferredText[index].includes(g.term)?g.weight:0),0)}))
+  .sort((a,b)=>b.rank-a.rank||b.hit.score-a.hit.score||a.hit.id.localeCompare(b.hit.id)).map(v=>v.hit);
+ const lanes=intent==='current-source'||intent==='output-material'||(intent==='project-continuation'&&!eligible.length)?[live,...supporting]:[...(preferredLane.length?[preferredLane]:[]),...supporting,live];
  const fused=new Map<string,Hit>();
  for(let rank=0;rank<o.limit;rank++)for(const lane of lanes){const hit=lane[rank];if(hit){const key=hit.kind+':'+hit.id;if(!fused.has(key))fused.set(key,live.find(h=>h.id===hit.id)||hit);}}
  const matches=[...fused.values()].slice(0,o.limit);

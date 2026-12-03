@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {fixture} from './activity-fixture.js';
-import {recallMemory,recallLimits} from '../src/recall.js';
+import {recallMemory,recallLimits,recallSchema} from '../src/recall.js';
 
 // Fictional, structurally reproducing natural-language requests that failed in 4A.
 // No private paths, personal statements or production corpus are embedded here.
@@ -49,7 +49,7 @@ test('maximum query and large corpus have bounded candidates, response text and 
   const query=(words+' '+ '职业转型 人工智能 旅行 远程办公 偏好 决定 测试 记忆 '+'q'.repeat(500)).slice(0,500);
   assert.equal(query.length,500);
   const phases:any[]=[];
-  const r=await recallMemory({...f.env,SEARCH_DB:db as any},{query,limit:50},event=>phases.push(event));
+  const r=await recallMemory({...f.env,SEARCH_DB:db as any},{query,limit:50},{observe:event=>phases.push(event)});
   const tokens=phases.find(p=>p.stage==='expand_compile').count;
   assert.ok(tokens<=recallLimits.sqlTokens);
   assert.ok(tokens*phases.find(p=>p.stage==='score_candidates').count<=recallLimits.candidateTokenBudget);
@@ -80,6 +80,20 @@ test('a note changing between ranking and excerpt extraction is omitted rather t
   f.env.SEARCH_DB.prepare=((sql:string)=>{if(sql.includes('WITH normalized'))f.sql.prepare('UPDATE notes SET content=?,indexed_at=?').run('unrelated replacement','2026-01-02');return original(sql);}) as any;
   const result=await recallMemory(f.env,{query:'quartz'});
   assert.equal(result.matches.length,0);assert.equal(result.insufficient_evidence,true);assert.equal(result.candidate_truncated,true);
+ }finally{f.sql.close();}
+});
+
+test('internal candidate retention preserves the caller-sized SQL budget and public limit',async()=>{
+ const f=fixture();try{
+  f.sql.prepare("INSERT INTO index_meta VALUES('root','fixture')").run();
+  for(let i=0;i<40;i++)f.sql.prepare('INSERT INTO notes VALUES(?,?,?,?,?,?,?,?)').run(`notes/quartz-${i}.md`,'quartz evidence','quartz evidence',15,null,null,'2026-01-01','fixture');
+  const normal:Record<string,number>={},retained:Record<string,number>={};
+  const a=await recallMemory(f.env,{query:'quartz',limit:5},{observe:e=>normal[e.stage]=e.count});
+  const b=await recallMemory(f.env,{query:'quartz',limit:5},{retainCandidates:true,observe:e=>retained[e.stage]=e.count});
+  assert.equal(a.matches.length,5);assert.ok(b.matches.length>5);
+  assert.equal(normal.notes_sql,retained.notes_sql);assert.equal(normal.score_candidates,retained.score_candidates);
+  assert.ok(b.matches.length<=recallLimits.candidatesPerStore*3);
+  assert.throws(()=>recallSchema.parse({query:'quartz',retainCandidates:true}));
  }finally{f.sql.close();}
 });
 
