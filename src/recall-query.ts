@@ -35,6 +35,19 @@ export function normalizeRecallText(text:string):string {
     .replace(/第([零一二三四五六七八九十两\d]{1,3})(?:个)?阶段/g,(_,n)=>` phase ${chineseNumber(n)} `)
     .replace(/\b(?:phase|stage)\s*(\d+)\b/g,'phase $1').replace(/\s+/g,' ').trim();
 }
+
+// A saved prompt or heading is not an explanation. Keep original lines for citations.
+export function statementLines(text:string,question:string){
+ const literal=normalizeRecallText(question).replace(/[?？]+$/,'');
+ return text.split('\n').flatMap((raw,offset)=>{
+  if(/^\s*(?:#{1,6}\s|```)/.test(raw))return [];
+  const normalized=normalizeRecallText(raw).replaceAll(literal,'');
+  const fragments=normalized.split(/(。|\.(?=\s)|[!?！？])/u);
+  const prose=fragments.filter((_,i)=>i%2===0&&fragments[i+1]!=='?'&&fragments[i+1]!=='？').join(' ').trim();
+  if(!prose||/^(?:q|question|user asked|用户问|曾收到提问|提问|问题)\s*[:：]?$/i.test(prose))return [];
+  return [{offset,raw,text:prose}];
+ });
+}
 function hasPhrase(text:string,phrase:string):boolean {
   if(/[\p{Script=Han}]/u.test(phrase))return text.includes(phrase);
   const escaped=phrase.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
