@@ -126,3 +126,38 @@ test('current source questions outrank generic status cues and plans are not tre
   assert.ok(!r.routing.gaps.some(s=>s.includes('project ID')));
  }finally{f.sql.close();}
 });
+
+test('review-judgment questions route to decision history instead of generic discovery',async()=>{
+ const f=setup();try{
+  const common={topic:'ai-cr',type:'decision' as const,agent:'fixture',session_ref:'fixture',source_refs:['fixture'],evidence:'user_statement' as const,stance:'confirmed' as const,authorization_ref:'fixture'};
+  await captureMemory(f.env,{...common,memory_id:'ai_cr_review_policy',summary:'AI CR 仍需要按风险分层保留人工审查。',context:'Claude Ship 将常规 PR 处理自动化，但高风险、核心状态机、计费和鉴权仍需人审。',occurred_at:'2026-01-01T00:00:00Z',valid_from:'2026-01-01T00:00:00Z'},[MEMORY_SCOPE],f.fetcher);
+  const r=await retrieveContext(f.env,{query:'研究 Claude Ship 之后，我对代码审查是否还需要人工参与有什么判断？'},noNetwork);
+  assert.equal(r.routing.intent,'decision-history');
+  assert.equal(r.mode,'timeline');
+  assert.ok(r.matches.some(h=>h.id==='ai_cr_review_policy'));
+  assert.ok(r.routing.steps.some(s=>s.route==='current-vs-history'));
+ }finally{f.sql.close();}
+});
+
+test('current Kooko performance outcomes route to the current resume rather than historical performance drafts',async()=>{
+ const f=setup();try{
+  note(f,'职业与工作/简历与月度回顾/2026-11-30.md','百度 Kooko 性能治理与用户体验：量化结果 29.3% 和 40.0%。');
+  note(f,'职业与工作/求职/历史轮次/性能优化.md','旧项目性能优化经历。');
+  const r=await retrieveContext(f.env,{query:'我在百度 Kooko 上做了哪些性能优化，当前有哪些量化结果？'},localReader(f));
+  assert.equal(r.routing.intent,'current-source');
+  assert.equal(r.matches[0]?.id,'职业与工作/简历与月度回顾/2026-11-30.md');
+  assert.ok(r.source_verifications.some(s=>s.path==='职业与工作/简历与月度回顾/2026-11-30.md'));
+ }finally{f.sql.close();}
+});
+
+test('future travel-planning preference questions prioritize captured preference memories',async()=>{
+ const f=setup();try{
+  const common={topic:'travel-planning',type:'preference' as const,agent:'fixture',session_ref:'fixture',source_refs:['fixture'],evidence:'user_statement' as const,stance:'confirmed' as const,authorization_ref:'fixture'};
+  await captureMemory(f.env,{...common,memory_id:'travel_quality',summary:'旅行规划优先保证体验和摄影质量，不追求打卡数量。',context:'以后旅行不要为了打卡数量赶行程。',occurred_at:'2026-01-01T00:00:00Z',valid_from:'2026-01-01T00:00:00Z'},[MEMORY_SCOPE],f.fetcher);
+  note(f,'travel/行程.md','旅行打卡行程和景点数量清单。');
+  const r=await retrieveContext(f.env,{query:'以后帮我规划旅行时，应该优先优化什么，而不是追求什么？'},noNetwork);
+  assert.equal(r.routing.intent,'preference-recall');
+  assert.ok(r.routing.steps.some(s=>s.route==='preference-memory'));
+  assert.ok(r.matches.some(h=>h.id==='travel_quality'));
+ }finally{f.sql.close();}
+});
