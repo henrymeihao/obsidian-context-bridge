@@ -4,6 +4,7 @@ import {fixture} from './activity-fixture.js';
 import {retrieveContext,type RetrievalOptions} from '../src/retrieval.js';
 import {captureMemory,MEMORY_SCOPE} from '../src/memory.js';
 import {appendActivity} from '../src/activity.js';
+import {recallMemory,type RecallExecution} from '../src/recall.js';
 
 function setup(){const f=fixture();f.sql.prepare("INSERT INTO index_meta VALUES('root','fixture')").run();return f;}
 function note(f:ReturnType<typeof setup>,path:string,text:string){f.sql.prepare('INSERT INTO notes VALUES(?,?,?,?,?,?,?,?)').run(path,text,text.toLowerCase(),text.length,null,null,'2026-01-01','fixture');}
@@ -14,6 +15,93 @@ function localReader(f:ReturnType<typeof setup>){return (async(url:any,init?:Req
  const row=f.sql.prepare('SELECT content FROM notes WHERE path=?').get(path) as {content:string}|undefined;
  return row?new Response(row.content,{headers:{etag:'fixture-live'}}):new Response(null,{status:404});
 }) as typeof fetch;}
+
+test('identical history/current note reads are reused only within one request',async()=>{
+ const f=setup();try{
+  note(f,'notes/陶艺.md','陶艺选择：更喜欢亲手制作。');
+  let scans=0;const prepare=f.env.SEARCH_DB.prepare.bind(f.env.SEARCH_DB);
+  f.env.SEARCH_DB.prepare=sql=>{
+   const statement=prepare(sql);
+   if(sql.includes('WITH candidates AS MATERIALIZED')){
+    const all=statement.all.bind(statement);
+    statement.all=async <T>()=>{scans++;return all<T>();};
+   }
+   return statement;
+  };
+  const query='我之前为什么选择陶艺？';
+  const first=await retrieveContext(f.env,{query,limit:5},noNetwork);
+  assert.ok(first.matches.some(h=>h.id==='notes/陶艺.md'));
+  assert.equal(scans,1);
+  const second=await retrieveContext(f.env,{query,limit:5},noNetwork);
+  assert.equal(scans,2,'a later request must read again');
+  assert.deepEqual(first.matches,second.matches);
+  f.sql.prepare("UPDATE index_meta SET value='other-vault' WHERE key='root'").run();
+  const wrong=await retrieveContext(f.env,{query,limit:5},noNetwork);
+  assert.equal(wrong.matches.length,0);
+ }finally{f.sql.close();}
+});
+
+test('note-read reuse is invalidated by an observed source version change',async()=>{
+ const f=setup();try{
+  note(f,'notes/陶艺.md','陶艺选择：原始记录。');
+  let scans=0;const prepare=f.env.SEARCH_DB.prepare.bind(f.env.SEARCH_DB);
+  f.env.SEARCH_DB.prepare=sql=>{
+   const statement=prepare(sql);
+   if(sql.includes('WITH candidates AS MATERIALIZED')){
+    const all=statement.all.bind(statement);
+    statement.all=async <T>()=>{
+     scans++;const rows=await all<T>();
+     if(scans===1)f.sql.prepare('UPDATE notes SET content=?,lower_content=?,indexed_at=?').run('陶艺选择：更新记录。','陶艺选择：更新记录。','2026-02-01');
+     return rows;
+    };
+   }
+   return statement;
+  };
+  const r=await retrieveContext(f.env,{query:'我之前为什么选择陶艺？',limit:5},noNetwork);
+  assert.equal(scans,2);
+  assert.ok(r.matches.some(h=>h.summary.includes('更新记录')));
+  assert.ok(!r.matches.some(h=>h.summary.includes('原始记录')));
+ }finally{f.sql.close();}
+});
+
+test('different entity filters never share a note candidate query',async()=>{
+ const f=setup();try{
+  note(f,'notes/quartz.md','Quartz Lab 选择陶艺。');
+  await appendActivity(f.env,{project:'quartz-lab',project_name:'Quartz Lab',task_id:'choice',task_name:'Choice',agent:'fixture',session_ref:'fixture',sources:['fixture'],evidence:'user_statement',event_id:'quartz_choice',occurred_at:'2026-01-01T00:00:00Z',kind:'decision',status:'completed',summary:'Quartz Lab 选择陶艺。'},f.fetcher);
+  let scans=0;const prepare=f.env.SEARCH_DB.prepare.bind(f.env.SEARCH_DB);
+  f.env.SEARCH_DB.prepare=sql=>{
+   const statement=prepare(sql);
+   if(sql.includes('WITH candidates AS MATERIALIZED')){
+    const all=statement.all.bind(statement);
+    statement.all=async <T>()=>{scans++;return all<T>();};
+   }
+   return statement;
+  };
+  const r=await retrieveContext(f.env,{query:'Quartz Lab 当时为什么选择陶艺？',limit:5},noNetwork);
+  assert.equal(scans,2,'the project-entity pass adds an independent literal filter');
+  assert.ok(r.matches.some(h=>h.id==='quartz_choice'));
+ }finally{f.sql.close();}
+});
+
+test('failed note reads are not retained or silently retried by request reuse',async()=>{
+ const f=setup();try{
+  note(f,'notes/陶艺.md','陶艺选择：亲手制作。');
+  let scans=0;const prepare=f.env.SEARCH_DB.prepare.bind(f.env.SEARCH_DB);
+  f.env.SEARCH_DB.prepare=sql=>{
+   const statement=prepare(sql);
+   if(sql.includes('WITH candidates AS MATERIALIZED')){
+    const all=statement.all.bind(statement);
+    statement.all=async <T>()=>{if(++scans===1)throw Error('D1_ERROR: overloaded');return all<T>();};
+   }
+   return statement;
+  };
+  const execution:RecallExecution={noteReads:new Map()};
+  await assert.rejects(()=>recallMemory(f.env,{query:'陶艺选择',limit:5},execution));
+  assert.equal(scans,1);assert.equal(execution.noteReads?.size,0);
+  const recovered=await recallMemory(f.env,{query:'陶艺选择',limit:5},execution);
+  assert.equal(scans,2);assert.ok(recovered.matches.some(h=>h.id==='notes/陶艺.md'));
+ }finally{f.sql.close();}
+});
 
 test('past-tense questions retain earlier task decisions without broadening explicit current mode',async()=>{
  const f=setup();try{

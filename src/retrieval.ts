@@ -49,7 +49,7 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  const intent=annual?'retrospective':explicitHistory?'decision-history':ownerChoice?'decision-recall':output?'output-material':source?'current-source':preference?'preference-recall':status?'project-continuation':'discovery';
  const effective:RecallOptions={...options,...(explicitHistory&&raw.mode===undefined&&!o.as_of?{mode:'timeline' as const}:{}),...((explicitHistory||annual)&&raw.detail===undefined?{detail:'context' as const}:{})};
  // Select evidence lanes from a bounded pool, then apply the caller's final limit.
- const candidateExecution:RecallExecution={retainCandidates:true};
+ const candidateExecution:RecallExecution={retainCandidates:true,noteReads:new Map()};
  const baseline=await recallMemory(env,effective,candidateExecution);steps.push({route:'lexical',query:q,matches:baseline.matches.length});
  const bundles:Hit[][]=[],live:Hit[]=[];
  let anyTruncated=baseline.candidate_truncated;
