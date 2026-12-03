@@ -4,6 +4,7 @@ import {getActivityContext} from './activity.js';
 import {readNote,safeParts} from './read.js';
 import {indexStatus,type SearchEnv} from './search.js';
 import {queryTerms,candidateTerms,normalizeRecallText,compileRelevance} from './recall-query.js';
+import {readStage} from './read-diagnostics.js';
 
 export const retrievalSchema=z.object({...recallSchema.shape,mode:z.enum(['current','timeline']).optional(),detail:z.enum(['summary','context']).optional(),strategy:z.enum(['auto','lexical']).default('auto')}).strict()
  .refine(v=>!v.from||!v.to||Date.parse(v.from)<=Date.parse(v.to),'Invalid time range');
@@ -52,7 +53,7 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  let anyTruncated=baseline.candidate_truncated;
  let activity:Awaited<ReturnType<typeof getActivityContext>>|undefined;
  const catalogUntil=[o.to,o.as_of,new Date().toISOString()].filter((s):s is string=>!!s).map(s=>new Date(s).toISOString()).sort()[0];
- const projects=o.types?.length?{results:[]}:await db.prepare(`SELECT project,json_extract(payload,'$.project_name') AS name,MAX(occurred_at) AS latest FROM shared_activity WHERE vault=? AND occurred_at>=? AND occurred_at<=? GROUP BY project ORDER BY latest DESC LIMIT 201`).bind(env.WEBDAV_ROOT,o.from?new Date(o.from).toISOString():'',catalogUntil).all<{project:string;name:string;latest:string}>();
+ const projects=o.types?.length?{results:[]}:await readStage('project_catalog_sql',()=>db.prepare(`SELECT project,json_extract(payload,'$.project_name') AS name,MAX(occurred_at) AS latest FROM shared_activity WHERE vault=? AND occurred_at>=? AND occurred_at<=? GROUP BY project ORDER BY latest DESC LIMIT 201`).bind(env.WEBDAV_ROOT,o.from?new Date(o.from).toISOString():'',catalogUntil).all<{project:string;name:string;latest:string}>());
  if(projects.results.length>200)gaps.push('Project discovery was capped at the 200 most recent projects.');
  const named=projects.results.slice(0,200).filter(p=>containsEntity(q,p.project)||containsEntity(q,p.name));
  const eligible=named.filter(p=>!o.topics?.length||o.topics.includes(p.project));
@@ -86,19 +87,19 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  const historicalBoundary=!!o.as_of||!!o.to&&Date.parse(o.to)<Date.now();
  if(historicalBoundary)gaps.push('Current live source reads were skipped for a historical time boundary; historical source versions are not reconstructed.');
  if(!o.types?.length&&!annual&&!historicalBoundary){
-  const freshness=await indexStatus(env);
+  const freshness=await readStage('freshness_sql',()=>indexStatus(env));
   if(freshness.root===env.WEBDAV_ROOT){
    const titleQuery=q.replace(/我以前|我过去|我们|我的|为什么|是什么|什么|怎么|哪些|下一步|当初|当时|找一下|帮我|请|关于|这个项目|这篇文章|目前|现在|以前|记录|做到哪里|做到哪|还缺|还没|出发前|要做/g,' ').replace(/\b(?:status|next steps?|current|why)\b/gi,' ').trim()||q;
    const terms=queryTerms(titleQuery),extra=aliases.filter(a=>a.when.test(q)).flatMap(a=>a.words);
    const tokens=candidateTerms({...terms,exact:[...terms.exact,...extra]}).sort((a,b)=>b.weight-a.weight).slice(0,80);
    const focus=candidateTerms({exact:(o.focus||[]).map(s=>s.normalize('NFKC').toLowerCase()),expanded:[],groups:[],grams:[]});
    const focusMatch=(column:string)=>`(CASE WHEN json_extract(value,'$.boundary') THEN (' '||lower(${column})||' ') GLOB ('*[^a-z0-9]'||json_extract(value,'$.term')||'[^a-z0-9]*') ELSE instr(lower(${column}),json_extract(value,'$.term'))>0 END)`;
-   const rows=await db.prepare(`SELECT path,modified,indexed_at,bytes,(SELECT COALESCE(SUM(json_extract(value,'$.weight')),0) FROM json_each(?) WHERE instr(lower(notes.path),json_extract(value,'$.term'))>0) AS lexical FROM notes
+   const rows=await readStage('filename_sql',()=>db.prepare(`SELECT path,modified,indexed_at,bytes,(SELECT COALESCE(SUM(json_extract(value,'$.weight')),0) FROM json_each(?) WHERE instr(lower(notes.path),json_extract(value,'$.term'))>0) AS lexical FROM notes
     WHERE NOT (path LIKE 'Agent共享/活动记录/%' OR path LIKE 'Agent共享/个人记忆/%' OR path LIKE 'Agent共享/项目/%' OR path='Agent共享/最近动态.md')
     AND (?='[]' OR EXISTS(SELECT 1 FROM json_each(?) WHERE ${focusMatch('notes.path')} OR ${focusMatch('notes.content')}))
     AND (?='[]' OR EXISTS(SELECT 1 FROM json_each(?) WHERE instr(lower(notes.path),value)>0 OR instr(lower(notes.content),value)>0))
     AND COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',modified),indexed_at)>=? AND COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',modified),indexed_at)<=?
-    AND lexical>0 ORDER BY lexical DESC,path LIMIT 33`).bind(JSON.stringify(tokens),JSON.stringify(focus),JSON.stringify(focus),JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),o.from?new Date(o.from).toISOString():'',o.to?new Date(o.to).toISOString():'9999').all<{path:string;modified:string|null;indexed_at:string;lexical:number;bytes:number}>();
+    AND lexical>0 ORDER BY lexical DESC,path LIMIT 33`).bind(JSON.stringify(tokens),JSON.stringify(focus),JSON.stringify(focus),JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),o.from?new Date(o.from).toISOString():'',o.to?new Date(o.to).toISOString():'9999').all<{path:string;modified:string|null;indexed_at:string;lexical:number;bytes:number}>());
    if(rows.results.length>32)anyTruncated=true;
    const score=compileRelevance(terms);
    const candidates=rows.results.slice(0,32).map(r=>{
