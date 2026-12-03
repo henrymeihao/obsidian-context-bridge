@@ -51,3 +51,28 @@ export function summarizeAnswers(rows:ReturnType<typeof scoreAnswer>[]){
   invocationErrors:rows.filter(r=>r.errors.includes('invocation_error')).length,
   claimCoverage:rows.length?rows.reduce((sum,r)=>sum+r.coverage,0)/rows.length:0};
 }
+
+export const providedSourceSchema=z.array(citation.extend({verifiedQuote:z.boolean()}).strict());
+export type ProvidedSources=z.infer<typeof providedSourceSchema>;
+
+// A separate protocol: known facts still require citations inside verified, supplied excerpts.
+export function scoreGroundedAnswer({expected,attempt,provided}:{expected:AnswerCase;attempt:AnswerAttempt;provided:ProvidedSources}){
+ const sources=providedSourceSchema.parse(provided),base=scoreAnswer(expected,attempt);
+ const parsed=attempt.status==='answered'?structuredAnswerSchema.safeParse(attempt.answer):null;
+ if(!parsed?.success)return {...base,protocol:'provided-grounded-claims-v2'};
+ const errors=[...base.errors],bad=new Set<string>();
+ for(const claim of parsed.data.claims){
+  if(claim.status!=='asserted')continue;
+  if(claim.citations.some(c=>!sources.some(s=>s.verifiedQuote&&s.path===c.path&&s.startLine<=c.startLine&&s.endLine>=c.endLine))){
+   bad.add(claim.id);errors.push(`unprovided_citation:${claim.id}`);
+  }
+ }
+ const alreadyWrong=(id:string)=>['unannotated_claim','missing_claim','unsupported_assertion','wrong_fact','unsupported_citation'].some(code=>base.errors.includes(`${code}:${id}`));
+ const removed=expected.facts.filter(f=>bad.has(f.id)&&!alreadyWrong(f.id)).length;
+ const correct=base.correct-removed;
+ return {...base,protocol:'provided-grounded-claims-v2',passed:base.passed&&bad.size===0,correct,coverage:correct/base.required,errors};
+}
+
+export function summarizeGroundedAnswers(rows:ReturnType<typeof scoreGroundedAnswer>[]){
+ return {...summarizeAnswers(rows),protocol:'provided-grounded-claims-v2'};
+}

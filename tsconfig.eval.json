@@ -1,4 +1,4 @@
 {
   "extends": "./tsconfig.json",
-  "include": ["scripts/evaluate-consumption.ts", "scripts/recall-evaluation.ts", "scripts/answer-evaluation.ts"]
+  "include": ["scripts/evaluate-consumption.ts", "scripts/recall-evaluation.ts", "scripts/answer-evaluation.ts", "scripts/evaluate-answers.ts", "scripts/recall-reference.ts"]
 }
