@@ -15,7 +15,8 @@ export const recallLimits={candidatesPerStore:64,noteCandidates:64,sqlTokens:128
 // Opt-in local instrumentation only. No queries, paths, content, credentials or automatic logs.
 export type RecallDiagnostic={stage:string;wallMs:number;count:number};
 type NoteCandidate={path:string;preview:string;matched:string;modified:string|null;indexed_at:string};
-export type RecallExecution={observe?:(event:RecallDiagnostic)=>void;retainCandidates?:true;noteReads?:Map<string,Promise<D1Result<NoteCandidate>>>};
+// taskHistory keeps a task's earlier events visible in current mode; corrected (superseded) records stay excluded.
+export type RecallExecution={observe?:(event:RecallDiagnostic)=>void;retainCandidates?:true;taskHistory?:true;noteReads?:Map<string,Promise<D1Result<NoteCandidate>>>};
 export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:RecallExecution={}) {
   let stage:ReadStage='recall_prepare';
   try{
@@ -50,8 +51,8 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
   mark('memory_sql',memory.results.length);
   stage='activity_sql';
   const activity= o.types?.length ? {results:[]} : await db.prepare(`SELECT a.*,${lexical("json_extract(a.payload,'$.summary')||' '||json_extract(a.payload,'$.details')","a.project||' '||json_extract(a.payload,'$.task_name')||' '||json_extract(a.payload,'$.project_name')","json_extract(a.payload,'$.summary')")} AS lexical FROM shared_activity a WHERE a.vault=? AND ${time('a.occurred_at')}
-    AND (?='[]' OR a.project IN (SELECT value FROM json_each(?))) ${current?`AND a.occurred_at<=? AND NOT EXISTS (SELECT 1 FROM shared_activity c WHERE c.vault=a.vault AND json_extract(c.payload,'$.supersedes')=a.event_id AND c.occurred_at<=?) AND NOT EXISTS (SELECT 1 FROM shared_activity n WHERE n.vault=a.vault AND n.project=a.project AND n.task_id=a.task_id AND n.occurred_at<=? AND json_extract(n.payload,'$.evidence') IN ('user_statement','observed_action') AND (n.occurred_at>a.occurred_at OR (n.occurred_at=a.occurred_at AND n.event_id>a.event_id)))`:''}
-    ${focus("json_extract(a.payload,'$.summary')||' '||json_extract(a.payload,'$.details')","a.project||' '||json_extract(a.payload,'$.task_name')||' '||json_extract(a.payload,'$.project_name')")} AND lexical>0 ORDER BY lexical DESC,a.event_id LIMIT ${cap}`).bind(JSON.stringify(tokens),env.WEBDAV_ROOT,from,to,JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),...(current?[at,at,at]:[]),...focusParams).all<{payload:string;event_id:string;occurred_at:string;recorded_at:string;vault_synced:number;project:string;task_id:string}>();
+    AND (?='[]' OR a.project IN (SELECT value FROM json_each(?))) ${current?`AND a.occurred_at<=? AND NOT EXISTS (SELECT 1 FROM shared_activity c WHERE c.vault=a.vault AND json_extract(c.payload,'$.supersedes')=a.event_id AND c.occurred_at<=?)${execution.taskHistory?'':` AND NOT EXISTS (SELECT 1 FROM shared_activity n WHERE n.vault=a.vault AND n.project=a.project AND n.task_id=a.task_id AND n.occurred_at<=? AND json_extract(n.payload,'$.evidence') IN ('user_statement','observed_action') AND (n.occurred_at>a.occurred_at OR (n.occurred_at=a.occurred_at AND n.event_id>a.event_id)))`}`:''}
+    ${focus("json_extract(a.payload,'$.summary')||' '||json_extract(a.payload,'$.details')","a.project||' '||json_extract(a.payload,'$.task_name')||' '||json_extract(a.payload,'$.project_name')")} AND lexical>0 ORDER BY lexical DESC,a.event_id LIMIT ${cap}`).bind(JSON.stringify(tokens),env.WEBDAV_ROOT,from,to,JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),...(current?execution.taskHistory?[at,at]:[at,at,at]:[]),...focusParams).all<{payload:string;event_id:string;occurred_at:string;recorded_at:string;vault_synced:number;project:string;task_id:string}>();
   mark('activity_sql',activity.results.length);
   stage='freshness_sql';
   const freshness=await indexStatus(env),root=freshness.root;
@@ -86,6 +87,10 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
   };
   const notes = root!==env.WEBDAV_ROOT || o.types?.length ? {results:[]} : await readNotes();
   mark(noteReused?'notes_reused':'notes_sql',notes.results.length);
+  // A record quoting the whole question sentence holds a saved prompt. The quoted copy is not
+  // evidence; the record is ranked on the rest of its text.
+  const sentence=normalizeRecallText(o.query).replace(/[?？]+$/,'').trim(),quoted=/[?？]\s*$/.test(o.query.trim())&&sentence.length>=12?sentence:'';
+  const unquoted=(text:string)=>quoted?normalizeRecallText(text).replaceAll(quoted,' '):normalizeRecallText(text);
   type Hit={kind:string;id:string;topic:string;type:string;summary:string;score:number;source:ReturnType<typeof sourceReference>;occurred_at:string|null;recorded_at:string|null;evidence:string;stance:string;vault_synced:boolean|null;indexed_at:string|null;conflict:boolean;revision?:number;source_refs?:string[];context?:string;context_source?:ReturnType<typeof sourceReference>};
   const hits:Hit[]=[],rankingText:string[]=[];
   stage='heads_sql';
@@ -102,8 +107,8 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
     hits.push({kind:'memory',id:v.memory_id,topic:v.topic,type:v.type,summary:v.summary,score,source:sourceReference(v.path,line,line),occurred_at:v.occurred_at,recorded_at:v.recorded_at,evidence:v.evidence,stance:v.stance,vault_synced:v.vault_synced,indexed_at:null,conflict:(conflicting?.n||0)>1,revision:v.revision,source_refs:v.source_refs,
       ...(o.detail==='context'?{context:v.context,...(v.context?{context_source:sourceReference(v.path,contextLine,contextLine+v.context.replace(/\r\n?/g,'\n').split('\n').length-1)}:{})}:{})});
   }
-  for(const r of activity.results.slice(0,candidateLimit)){const v=JSON.parse(r.payload),title=r.project+' '+v.task_name+' '+v.project_name,base=scoreText(v.summary+' '+v.details,title);if(!base)continue;
-    const score=base+scoreText(v.summary,title);
+  for(const r of activity.results.slice(0,candidateLimit)){const v=JSON.parse(r.payload),title=r.project+' '+v.task_name+' '+v.project_name,head=normalizeRecallText(title),base=scoreText.normalized(unquoted(v.summary+' '+v.details),head);if(!base)continue;
+    const score=base+scoreText.normalized(unquoted(v.summary),head);
     // Activity renderer places summary after the progress heading; correction adds one metadata line.
     const lines=renderEvent(v,r.recorded_at).split('\n'),line=lines.indexOf('## 进展')+3;
     rankingText.push(title+' '+v.summary+' '+v.details);

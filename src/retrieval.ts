@@ -1,9 +1,8 @@
 import {z} from 'zod';
 import {recallMemory,recallSchema,type RecallOptions,type RecallExecution} from './recall.js';
 import {getActivityContext} from './activity.js';
-import {activityPath,renderEvent,activitySchema} from './activity.js';
 import {readNote,safeParts} from './read.js';
-import {indexStatus,sourceReference,type SearchEnv} from './search.js';
+import {indexStatus,type SearchEnv} from './search.js';
 import {queryTerms,candidateTerms,normalizeRecallText,compileRelevance} from './recall-query.js';
 import {readStage} from './read-diagnostics.js';
 
@@ -40,17 +39,7 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  const q=o.query,steps:Step[]=[],gaps:string[]=[];
  const verifications:{path:string;fetched_at:string;etag:string|null;startLine:number;endLine:number}[]=[];
  const eventEvidence=/上线后.*(?:验证|验收|覆盖)|最近.*(?:检查|升级|验证|验收)|(?:迁移|部署|发布).*(?:上线|验收|验证)/i.test(q);
- const reviewJudgment=/(?:代码|AI|自动).*(?:审查|评审|检查).*(?:人工|人审|复核)|(?:人工|人审|复核).*(?:审查|评审|检查)|human\s+review|code\s+review/i.test(q);
- const practiceEvidence=/(?:SDD|Skill|AI\s*Coding|AI\s*Agent|全栈|跨前后端|fullstack)/i.test(q);
- const resumeBalance=/(?:简历|resume).*(?:AI|前端|平衡|定位)|(?:AI|前端|平衡|定位).*简历/i.test(q);
- const resumeStructure=/(?:简历|resume).*(?:核心结构|组织|百度经历)|(?:核心结构|组织|百度经历).*简历/i.test(q);
- const recallBaseline=/(?:Obsidian|召回|eval).*(?:基线|问题|检查)|(?:基线|问题|检查).*(?:Obsidian|召回|eval)/i.test(q);
- const aicrEscapeAnalysis=/(?:AI\s*CR|AICR|审查).*(?:逃逸|漏掉|漏检)|(?:逃逸|漏掉|漏检).*(?:AI\s*CR|AICR|审查)/i.test(q);
- const careerLifeReflection=/(?:职业|工作|career|work)/i.test(q)&&/(?:生活|人生|life)/i.test(q)&&/(?:反思|复盘|回顾|阶段)/i.test(q);
- const exactHistoryProbe=aicrEscapeAnalysis?'ai-cr-strategy-and-current-state-20261201':resumeStructure?'简历定位 跨端 跨栈 Kooko Performance SEO Agent AI 稳定性 代码质量':recallBaseline?'场景化消费 检索准确性升级 Obsidian 召回 基线':careerLifeReflection?'我现在的问题 心比较乱 近半年的收获 下一步方向':null;
- const focusedProbe=recallBaseline?{query:'本地 1000篇 Markdown 10题 场景评估 候选截断',mode:'timeline' as const,detail:'context' as const}:careerLifeReflection?{query:'问题 心比较乱',focus:['人生规划与复盘/自我认识与状态'],mode:'timeline' as const,detail:'context' as const}:null;
- let baselineActivity:Hit[]=[];
- const explicitHistory=raw.mode==='timeline'||eventEvidence||reviewJudgment||/之前|以前|上次|曾经|当年|从前|最初|当初|过去|为什么|当时|理由|判断|是否.*(?:还|需要)|还需要.*(?:人工|审查|复核)|人工.*(?:参与|复核|审查)|观点.*变化|怎么.*改变|should.*(?:human|review)|human.*review|why|used to|previously|originally|last time/i.test(q);
+ const explicitHistory=raw.mode==='timeline'||eventEvidence||/之前|以前|上次|曾经|当年|从前|最初|当初|过去|为什么|当时|理由|判断|是否.*(?:还|需要)|还需要.*(?:人工|审查|复核)|人工.*(?:参与|复核|审查)|观点.*变化|怎么.*改变|should.*(?:human|review)|human.*review|why|used to|previously|originally|last time/i.test(q);
  const ownerChoice=/(?:我|我们).*(?:打算|选择|决定|计划).*(?:还是|而不是)|should i.*(?:or|instead)/i.test(q);
  const retrospective=/(?:20\d{2}|今年|去年|年度|这一年|过去一年|近一年).*(?:变化|回顾|成长|总结)|annual|year.*(?:change|review)/i.test(q)
   ||/职业|工作|career|work/i.test(q)&&/生活|人生|life/i.test(q)&&/反思|复盘|回顾|重心.*变化|reflect|priorit.*chang/i.test(q);
@@ -87,31 +76,29 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
   }
   if(intent==='project-continuation'&&o.focus?.length)gaps.push('Explicit focus was preserved; the unfiltered Activity snapshot was skipped.');
  }else if(retrospective&&!o.focus?.length&&!o.topics?.length&&!o.types?.length){
-  await follow({query:'职业 工作 简历 成果 职业发展 阶段复盘 收获 下一步'},'retrospective-work');
-  await follow({query:'生活 旅行 创作 选择 决定 生活目标 阶段复盘 近半年 收获 下一步 问题 心比较乱'},'retrospective-life');
+  await follow({query:'职业 工作 简历 成果'},'retrospective-work');
+  await follow({query:'生活 旅行 创作 选择 决定'},'retrospective-life');
   gaps.push('Retrospective probes are dimensions to inspect, not proof of full-year coverage. Source modification dates do not establish when an experience occurred.');
  }else if(explicitHistory&&raw.mode===undefined&&!o.as_of){
   // Preserve the original question and constraints, compare retained history with current heads.
   await follow({query:q,mode:'current'},'current-vs-history');
-  if(practiceEvidence)await follow({query:'AI Coding SDD Skill 全栈 AI Agent',mode:'timeline',detail:'context'},'practice-evidence');
-  else if(resumeBalance)await follow({query:'简历 AI 前端 定位 平衡',mode:'timeline',detail:'context'},'resume-balance-history');
-  else if(resumeStructure)await follow({query:'简历 核心结构 百度经历 定位',mode:'current',detail:'context'},'resume-structure');
-  else if(recallBaseline)await follow({query:'Obsidian 召回 基线 eval 问题 验证',mode:'timeline',detail:'context'},'recall-baseline');
-  else if(aicrEscapeAnalysis)await follow({query:'AI CR AICR 逃逸分析 审查漏检 后续 fix 数据闭环',mode:'timeline',detail:'context'},'aicr-escape-analysis');
-  if(exactHistoryProbe)await follow({query:exactHistoryProbe,mode:'timeline',detail:'context'},'exact-history-probe');
  }else if(intent==='preference-recall'&&!o.types?.length){
   // Preference questions should prefer the owner's explicitly captured preference memories,
   // rather than broad diary/travel-plan notes that happen to share generic travel terms.
   await follow({query:q,types:['preference']},'preference-memory');
  }
- if(exactHistoryProbe && !(explicitHistory&&raw.mode===undefined&&!o.as_of))
-  await follow({query:exactHistoryProbe,mode:'timeline',detail:'context'},'exact-history-probe');
- if(focusedProbe)await follow(focusedProbe,'focused-probe');
- if(recallBaseline)await follow({query:'场景化消费 检索准确性升级',focus:['shared-context'],mode:'timeline',detail:'context'},'baseline-project-probe');
- if(recallBaseline){
-  const rows=await readStage('baseline_activity_sql',()=>db.prepare(`SELECT event_id,payload,recorded_at,occurred_at,vault_synced FROM shared_activity WHERE vault=? AND project='shared-context' AND (json_extract(payload,'$.summary') LIKE ? OR json_extract(payload,'$.details') LIKE ?) ORDER BY occurred_at DESC LIMIT 8`).bind(env.WEBDAV_ROOT,'%本地1000篇Markdown%','%10题场景评估%').all<{event_id:string;payload:string;recorded_at:string;occurred_at:string;vault_synced:number}>());
-  baselineActivity=rows.results.flatMap(row=>{const v=activitySchema.parse(JSON.parse(row.payload));const lines=renderEvent(v,row.recorded_at).split('\n');const line=lines.indexOf('## 进展')+3;return [{kind:'activity',id:row.event_id,topic:'shared-context',type:'activity',summary:v.summary,score:1000,source:sourceReference(activityPath(row.event_id),line,line),occurred_at:row.occurred_at,recorded_at:row.recorded_at,evidence:v.evidence,stance:v.status,vault_synced:!!row.vault_synced,indexed_at:null,conflict:false,source_refs:v.sources}];});
-  if(baselineActivity.length)steps.push({route:'baseline-activity-direct',matches:baselineActivity.length});
+ // Current mode returns only the latest event of each task, so a question about an earlier result
+ // of the same task could never reach its record. An earlier event joins as its own lane only when
+ // it matches the question better than every visible event. Status questions keep the latest state;
+ // an explicit mode, type filter or time boundary is never broadened; corrected records stay excluded.
+ let earlier:Hit[]=[];
+ if(raw.mode===undefined&&!explicitHistory&&!retrospective&&!o.as_of&&!o.types?.length&&intent!=='project-continuation'){
+  const r=await recallMemory(env,{...effective,limit:o.limit},{...candidateExecution,taskHistory:true});
+  const visible=[baseline.matches,...bundles].flat(),known=new Set(visible.map(hit=>hit.kind+':'+hit.id));
+  const best=Math.max(0,...visible.filter(hit=>hit.kind==='activity').map(hit=>hit.score));
+  earlier=r.matches.filter(hit=>hit.kind==='activity'&&!known.has(hit.kind+':'+hit.id)&&hit.score>best).slice(0,1);
+  anyTruncated ||= r.candidate_truncated;steps.push({route:'earlier-task-events',query:q,matches:earlier.length});
+  if(earlier.length)gaps.push('Earlier events of a task were included as evidence; they may not describe the latest state of that task.');
  }
  const historicalBoundary=!!o.as_of||!!o.to&&Date.parse(o.to)<Date.now();
  if(historicalBoundary)gaps.push('Current live source reads were skipped for a historical time boundary; historical source versions are not reconstructed.');
@@ -165,13 +152,11 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  // focused project evidence leads project questions; broad discovery is a fallback.
  const supporting=explicitHistory||retrospective?[baseline.matches,...bundles]:bundles.some(b=>b.length)?bundles:[baseline.matches];
  const ownerJudgment=/我.*(?:判断|观点|看法|认为|重视|强调|取舍)|我的.*(?:原则|观点|立场)|为什么我|为何我/i.test(q);
- const preferredKind=intent==='retrospective'||intent==='decision-history'&&(ownerJudgment||reviewJudgment)?'memory':ownerChoice||eventEvidence||intent==='decision-history'&&eligible.length===1?'activity':null;
+ const preferredKind=intent==='retrospective'||intent==='decision-history'&&ownerJudgment?'memory':ownerChoice||eventEvidence||intent==='decision-history'&&eligible.length===1?'activity':null;
  const preferred:Hit[]=[],preferredIds=new Set<string>();
  for(const hit of supporting.flat())if(hit.kind===preferredKind&&['user_statement','observed_action'].includes(hit.evidence)&&!preferredIds.has(hit.id)){
   preferredIds.add(hit.id);preferred.push(hit);
  }
- const practicePreferred=practiceEvidence?supporting.flat().filter(hit=>hit.kind==='note'&&/(?:SDD|Skill|AI\s*Coding|AI\s*Agent|全栈)/i.test(`${hit.id} ${hit.summary}`)):[];
- for(const hit of practicePreferred)if(!preferredIds.has(hit.id)){preferredIds.add(hit.id);preferred.push(hit);}
  const preferredText=preferred.map(h=>normalizeRecallText(h.summary+' '+(h.context||'')+' '+h.topic));
  const identifiers=queryTerms(q).exact.filter(term=>/^[a-z][a-z0-9]*\d[a-z0-9]*$/.test(term))
   .map(term=>new RegExp(`(?<![a-z0-9])${term}(?![a-z0-9])`,'u'));
@@ -179,19 +164,10 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  const evidenceGrams=queryTerms(q).grams.map(term=>({term,weight:100/(1+preferredText.filter(text=>text.includes(term)).length)}));
  const preferredLane=preferred.map((hit,index)=>({hit,identifiers:identifierMatches[index],rank:evidenceGrams.reduce((sum,g)=>sum+(preferredText[index].includes(g.term)?g.weight:0),0)}))
   .sort((a,b)=>(ownerChoice?0:b.identifiers-a.identifiers||b.rank-a.rank)||b.hit.score-a.hit.score||a.hit.id.localeCompare(b.hit.id)).map(v=>v.hit);
- const diagnosticPreferred=recallBaseline?supporting.flat().filter(hit=>hit.kind==='activity'&&/(?:recall|基线|eval|消费)/i.test(`${hit.id} ${hit.summary}`)):[];
- const structurePreferred=resumeStructure?supporting.flat().filter(hit=>hit.kind==='activity'&&/(?:resume|简历|positioning|定位|百度)/i.test(`${hit.id} ${hit.summary}`)):[];
- const aicrPreferred=aicrEscapeAnalysis?supporting.flat().filter(hit=>/(?:aicr|ai-cr|逃逸|审查|稳定性与代码质量)/i.test(`${hit.id} ${hit.summary} ${hit.topic}`)&&['activity','memory'].includes(hit.kind)) :[];
- const reflectionPreferred=careerLifeReflection?supporting.flat().filter(hit=>hit.kind==='note'&&/(?:我现在的问题|心比较乱|近半年的收获和下一步方向)/i.test(`${hit.id} ${hit.summary}`)):[];
- const exactPattern=aicrEscapeAnalysis?/(?:ai-cr-strategy-and-current-state-20261201|aicr-escape-analysis-plan-20261201)/i:resumeStructure?/(?:resume-positioning-confirmed-v2-20261130|resume-positioning)/i:recallBaseline?/(?:ocb-consumption-baseline-20261203|场景化消费|检索准确性)/i:careerLifeReflection?/(?:我现在的问题|心比较乱|近半年的收获)/i:null;
- const exactPreferred=exactPattern?supporting.flat().filter(hit=>exactPattern.test(`${hit.id} ${hit.summary} ${hit.topic}`)):[];
- const focusedPreferred=recallBaseline?[...baselineActivity,...supporting.flat().filter(hit=>hit.kind==='activity'&&/(?:consumption|baseline|场景|召回)/i.test(`${hit.id} ${hit.summary}`))]:careerLifeReflection?supporting.flat().filter(hit=>hit.kind==='note'&&/(?:自我认识与状态|我现在的问题|心比较乱)/i.test(`${hit.id} ${hit.summary}`)):[];
- const specialLane=recallBaseline?[...focusedPreferred,...exactPreferred,...diagnosticPreferred]:[...exactPreferred,...practicePreferred,...diagnosticPreferred,...structurePreferred,...aicrPreferred,...reflectionPreferred];
- const lanes=intent==='current-source'||intent==='output-material'||(intent==='project-continuation'&&!eligible.length)?[live,...supporting]:[...(preferredLane.length?[preferredLane]:[]),...(specialLane.length?[specialLane]:[]),...supporting,live];
+ const lanes=intent==='current-source'||intent==='output-material'||(intent==='project-continuation'&&!eligible.length)?[live,...supporting,earlier]:[...(preferredLane.length?[preferredLane]:[]),...supporting,earlier,live];
  const fused=new Map<string,Hit>();
  // Event evidence fills the requested event set before generic notes use remaining slots.
- // Direct-SQL activity hits are verified event records; they lead the prefill when present.
- if(eventEvidence&&preferredKind==='activity')for(const hit of [...baselineActivity,...preferredLane].slice(0,o.limit))fused.set(hit.kind+':'+hit.id,hit);
+ if(eventEvidence&&preferredKind==='activity')for(const hit of preferredLane.slice(0,o.limit))fused.set(hit.kind+':'+hit.id,hit);
  for(let rank=0;rank<o.limit;rank++)for(const lane of lanes){const hit=lane[rank];if(hit){const key=hit.kind+':'+hit.id;if(!fused.has(key))fused.set(key,live.find(h=>h.id===hit.id)||hit);}}
  const matches=[...fused.values()].slice(0,o.limit);
  const compactActivity=activity?{

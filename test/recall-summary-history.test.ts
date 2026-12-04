@@ -35,14 +35,35 @@ test('last-time and once questions retain historical decisions but explicit curr
  }finally{f.sql.close();}
 });
 
-test('event-evidence prefill keeps the direct activity record ahead of generic lexical decoys',async()=>{
+test('a question about an earlier task result reaches that event unless current state is requested',async()=>{
  const f=fixture();try{
   f.sql.prepare("INSERT INTO index_meta VALUES('root','fixture')").run();
-  const common={project:'shared-context',project_name:'Shared Context',task_id:'recall-eval',task_name:'Recall Eval',agent:'fixture',session_ref:'fixture',sources:['fixture'],evidence:'observed_action' as const,kind:'result' as const,status:'completed' as const};
-  await appendActivity(f.env,{...common,event_id:'baseline-target',occurred_at:'2026-01-02T00:00:00Z',summary:'已建立本地1000篇Markdown的10题场景评估，并实际复查生产三问。',details:'宽题存在偏题与候选截断。'},f.fetcher);
-  for(let i=0;i<6;i++)await appendActivity(f.env,{...common,event_id:`baseline-decoy-${i}`,occurred_at:`2026-01-0${3+i}T00:00:00Z`,summary:`Obsidian 召回基线检查发现的问题 ${i}：候选截断与排序噪声。`},f.fetcher);
-  const result=await retrieveContext(f.env,{query:'最近对 Obsidian 召回做基线检查，实际发现了哪些问题？',limit:5},f.fetcher);
-  assert.equal(result.matches[0]?.id,'baseline-target');
+  const common={project:'kiln-lab',project_name:'Kiln Lab',agent:'fixture',session_ref:'fixture',sources:['fixture'],evidence:'observed_action' as const,status:'completed' as const};
+  await appendActivity(f.env,{...common,task_id:'firing',task_name:'Firing',event_id:'kiln-glaze-result',occurred_at:'2026-01-01T00:00:00Z',kind:'result',summary:'窑炉第一轮试烧完成，釉面出现针孔，改用慢速降温。'},f.fetcher);
+  await appendActivity(f.env,{...common,task_id:'firing',task_name:'Firing',event_id:'kiln-shelf-progress',occurred_at:'2026-02-01T00:00:00Z',kind:'progress',summary:'窑炉层板已更换，等待排期。'},f.fetcher);
+  await appendActivity(f.env,{...common,task_id:'cause',task_name:'Cause',event_id:'kiln-wrong-cause',occurred_at:'2026-01-02T00:00:00Z',kind:'result',summary:'窑炉第一轮试烧的釉面针孔来自过期釉料。'},f.fetcher);
+  await appendActivity(f.env,{...common,task_id:'cause',task_name:'Cause',event_id:'kiln-cause-fixed',occurred_at:'2026-01-03T00:00:00Z',kind:'correction',supersedes:'kiln-wrong-cause',summary:'更正：原因尚未确认。'},f.fetcher);
+  const query='窑炉第一轮试烧的釉面出了什么状况？';
+  const auto=await retrieveContext(f.env,{query,limit:5},f.fetcher);
+  assert.ok(auto.matches.some(hit=>hit.id==='kiln-glaze-result'));
+  assert.ok(!auto.matches.some(hit=>hit.id==='kiln-wrong-cause'));
+  assert.ok(auto.routing.gaps.some(gap=>gap.startsWith('Earlier events of a task')));
+  const current=await retrieveContext(f.env,{query,mode:'current',limit:5},f.fetcher);
+  assert.ok(!current.matches.some(hit=>hit.id==='kiln-glaze-result'));
+  const status=await retrieveContext(f.env,{query:'窑炉试烧目前进展如何？',limit:5},f.fetcher);
+  assert.ok(!status.routing.steps.some(step=>step.route==='earlier-task-events'));
+ }finally{f.sql.close();}
+});
+
+test('a record that only quotes the question does not outrank the record answering it',async()=>{
+ const f=fixture();try{
+  f.sql.prepare("INSERT INTO index_meta VALUES('root','fixture')").run();
+  const common={project:'expo-plan',project_name:'Expo Plan',agent:'fixture',session_ref:'fixture',sources:['fixture'],evidence:'observed_action' as const,kind:'result' as const,status:'completed' as const,occurred_at:'2026-01-01T00:00:00Z'};
+  const query='陶艺展的开幕日期最后定在哪一天？';
+  await appendActivity(f.env,{...common,task_id:'checklist',task_name:'Checklist',event_id:'expo-open-questions',summary:'整理了待确认清单。',details:`清单：${query}场地押金由谁支付？`},f.fetcher);
+  await appendActivity(f.env,{...common,task_id:'schedule',task_name:'Schedule',event_id:'expo-opening-date',summary:'陶艺展开幕日期定在五月三日。'},f.fetcher);
+  const result=await recallMemory(f.env,{query,limit:5});
+  assert.equal(result.matches[0]?.id,'expo-opening-date');
  }finally{f.sql.close();}
 });
 

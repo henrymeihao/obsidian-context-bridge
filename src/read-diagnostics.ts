@@ -1,6 +1,6 @@
 export type ReadStage = 'operation' | 'serialization' | 'recall_prepare' | 'memory_sql' | 'activity_sql'
  | 'freshness_sql' | 'notes_sql' | 'heads_sql' | 'score_candidates' | 'excerpt_sql' | 'view_conflicts_sql'
- | 'response_assembly' | 'project_catalog_sql' | 'filename_sql' | 'baseline_activity_sql';
+ | 'response_assembly' | 'project_catalog_sql' | 'filename_sql';
 
 export class ReadFailure extends Error {
  constructor(readonly stage:ReadStage,cause:unknown){super('Read failed.',{cause});}

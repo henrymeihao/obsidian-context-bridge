@@ -8,7 +8,20 @@ Rejected premise: replacing candidate ranking with one general lexical score is 
 
 Next checks target earlier faults: interpretation of explicit historical wording, missing paraphrase equivalence, and questions spanning multiple evidence dimensions. Semantic models first run a fixed fictional contrast set, with all downloads complete before inference and network access forbidden during inference. A synthetic pass is not a representative accuracy result.
 
-Resolved fault: the event-evidence prefill filled every output slot from generic lexical activity candidates before the direct-SQL activity lane entered fusion, so a verified baseline record never reached the top five. Direct activity hits now lead that prefill; the lane is empty for other question classes, so their ordering is unchanged. Frozen original 30 cases and extra 12 cases both reach full coverage at five with zero per-case regressions, zero invocation errors and all excerpts verified; 154 tests, `check`, `check:eval` and `git diff --check` pass. A regression test with lexical decoys locks the prefill order. Coverage saturation on the frozen suites is not evidence of production accuracy; keep these routing rules experimental until they survive live traffic.
+Retracted result: the earlier "full coverage on both frozen suites" came from routes written against the failing questions themselves. They matched four question topics by regular expression and then probed for target file names and target summary text. They are removed. Without them the original 30 cases score 90.0% and the 12 reworded cases 79.2%; on questions about documents never used in tuning they changed nothing.
+
+Held-out check (2026-12-04): 56 questions over a seeded sample of records and notes that no tuned case points to, split by sample order into 28 development and 28 test questions before any was read. Only the development half was inspected while changing code; the test half was scored once per code state and read as totals. The questions were written by the assistant after reading each target, so they share more wording with the target than an owner's unprompted question would; treat the figures as an upper bound for lexical recall, with a wide interval at this sample size.
+
+| Suite | Pushed main (72b5ade) | Topic routes removed | Current |
+| --- | --- | --- | --- |
+| Original 30 (tuned) | 100% | 90.0% | 90.0% |
+| Reworded 12 (tuned) | 100% | 79.2% | 79.2% |
+| Held-out development 28 | 71.4% | 71.4% | 89.3% |
+| Held-out test 28 | 60.7% | 60.7% | 75.0% |
+
+Two general faults were found on the development half and fixed. Current mode keeps only the latest event of each task, so a question about an earlier result of that task could not reach its record; one earlier event now joins the result when it matches the question better than every visible event, except for status questions, explicit modes, type filters and time boundaries. An Activity record that quotes the whole question (the benchmark archive stored in the vault does) was ranked as its best match; the quoted copy is now ignored and the record is ranked on the rest of its text.
+
+Rejected on the same evidence: a dedicated personal-memory lane, a fixed store rotation in fusion, and candidate-rarity ordering inside Memory and Activity each lost more tuned-suite cases than they gained. Remaining misses are mostly short personal memories whose wording differs from the question (0 of 3 on the test half); lexical matching does not reach them.
 
 Run each ranking diagnostic through `evaluate-consumption.ts --engine bm25-document`, `bm25-passage`, or `rrf-passage`. Use `--snapshot`, `--cases`, `--clock`, a fresh private `--out work/...json`, and a freshly generated `--baseline-report`. Reports are write-once. The default `legacy` engine remains unchanged by these experimental adapters. Full-field reads and scans are intentionally local; their duration is not a production latency measurement.
 
