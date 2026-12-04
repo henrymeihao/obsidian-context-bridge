@@ -33,3 +33,18 @@ test('V3 migration preserves Activity and note data and matches fresh schema',()
   }
  }finally{db.close();fresh.close();}
 });
+
+test('recall miss migration is additive, repeatable and matches fresh schema',()=>{
+ const db=new DatabaseSync(':memory:'),fresh=new DatabaseSync(':memory:');
+ try{
+  const schema=readFileSync(new URL('../schema.sql',import.meta.url),'utf8');
+  db.exec(schema.split('-- Reports of questions')[0]);
+  db.exec("INSERT INTO personal_memory(vault,memory_id,topic,type,payload,fingerprint,dedup_key,revision,occurred_at,recorded_at) VALUES('fixture','preserved','demo','preference','{}','hash','key',1,'2026','2026')");
+  assert.equal(db.prepare("SELECT name FROM sqlite_master WHERE name='missed_recalls'").get(),undefined);
+  const migration=readFileSync(new URL('../migrations/0003_missed_recalls.sql',import.meta.url),'utf8');
+  db.exec(migration);db.exec(migration);fresh.exec(schema);
+  assert.equal(db.prepare('SELECT memory_id FROM personal_memory').get()!.memory_id,'preserved');
+  assert.deepEqual(db.prepare('PRAGMA table_info(missed_recalls)').all(),fresh.prepare('PRAGMA table_info(missed_recalls)').all());
+  assert.deepEqual(db.prepare('PRAGMA index_list(missed_recalls)').all(),fresh.prepare('PRAGMA index_list(missed_recalls)').all());
+ }finally{db.close();fresh.close();}
+});

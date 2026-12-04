@@ -43,3 +43,26 @@ test('eval rejects malformed responses and invalid suites without manufacturing 
  assert.equal(scoreCase(question,{status:'returned',result:{matches:[hit('notes/a.md')]}},()=>{throw Error('Corrupted source');}).outcome,'error');
  assert.ok(!verifyExcerpt('Fixture evidence\n',{...hit('notes/a.md'),summary:'Fixture evidence  '}));
 });
+
+test('eval reports rank, labelled precision and answer support only where the suite annotates them',()=>{
+ const single={id:'ranked',query:'Which glaze did the Quartz Lab kiln use?',origin:'synthetic fixture',expected:[['notes/a.md']]};
+ const text=(path:string,summary:string)=>({...hit(path),summary});
+ const plain=scoreCase(single,{status:'returned',result:{matches:[hit('noise/0.md'),hit('noise/1.md'),hit('notes/a.md')]}});
+ assert.equal(plain.firstRank,3);assert.equal(plain.precisionAt5,null);assert.equal(plain.answerSupportAt5,null);
+ const labelled=evaluationCases.parse([{...single,relevant:['notes/related.md'],answer:[['Celadon','青瓷'],['1280']]}])[0];
+ const row=scoreCase(labelled,{status:'returned',result:{matches:[text('notes/a.md','The kiln used CELADON glaze'),text('notes/related.md','Firing notes'),text('noise/0.md','Unrelated'),text('noise/1.md','Unrelated')]}});
+ assert.equal(row.firstRank,1);assert.equal(row.precisionAt5,0.5);assert.equal(row.answerSupportAt5,0.5);
+ const context=scoreCase(labelled,{status:'returned',result:{matches:[{...text('notes/a.md','青瓷'),context:'Fired at 1280 degrees',context_source:{path:'notes/a.md',startLine:3,endLine:3}}]}});
+ assert.equal(context.answerSupportAt5,1);assert.equal(context.precisionAt5,1);
+ const missed=scoreCase(labelled,{status:'returned',result:{matches:[]}});
+ assert.equal(missed.firstRank,null);assert.equal(missed.precisionAt5,null);assert.equal(missed.answerSupportAt5,0);
+ const failed=scoreCase(labelled,{status:'error',message:'Read unavailable'});
+ assert.equal(failed.answerSupportAt5,0);assert.equal(failed.precisionAt5,null);
+ const metrics=summarizeEvaluation([plain,row,missed]);
+ assert.equal(metrics.top1,1);assert.equal(metrics.top3,2);assert.ok(Math.abs(metrics.mrrAt5-(1/3+1)/3)<1e-9);
+ assert.equal(metrics.precisionLabeledCases,1);assert.equal(metrics.precisionAt5,0.5);
+ assert.equal(metrics.answerLabeledCases,2);assert.equal(metrics.answerSupportAt5,0.25);
+ const unlabelled=summarizeEvaluation([plain]);
+ assert.equal(unlabelled.precisionAt5,null);assert.equal(unlabelled.answerSupportAt5,null);
+ assert.throws(()=>evaluationCases.parse([{...single,answer:[]}]));
+});

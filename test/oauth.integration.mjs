@@ -130,6 +130,22 @@ test('fresh OAuth + PKCE + MCP read, scoped append and idempotent retry', async 
   assert.equal(why.mode,'timeline');assert.equal(why.detail,'context');
   const invalidMemory=await rpc(memoryWriter,'tools/call',{name:'capture_memory',arguments:{...memory,memory_id:'oauth_memory_bad',evidence:'inference',stance:'confirmed'}});
   assert.equal(invalidMemory.result.isError,true);
+  const missReport={miss_id:'oauth_miss_0001',query:'我想转行的事后来怎么说的？',expected:['Agent共享/个人记忆/事件/'+memory.memory_id+'.md'],agent:'ChatGPT'};
+  const missDenied=await rpc(token,'tools/call',{name:'report_recall_miss',arguments:missReport});
+  assert.equal(missDenied.result.isError,true);
+  assert.ok(missDenied.result._meta['mcp/www_authenticate'][0].includes('context:write:memory'));
+  for(const allowed of [memoryWriter,activityWriter]){
+    const reported=await rpc(allowed,'tools/call',{name:'report_recall_miss',arguments:missReport});
+    assert.ok(!reported.result.isError,JSON.stringify(reported));
+    assert.equal(JSON.parse(reported.result.content[0].text).total_reports,1);
+  }
+  const missUnknown=await rpc(memoryWriter,'tools/call',{name:'report_recall_miss',arguments:{...missReport,miss_id:'oauth_miss_0002',expected:['Agent共享/个人记忆/事件/never_saved_memory.md']}});
+  assert.equal(missUnknown.result.isError,true);
+  assert.ok(missUnknown.result.content[0].text.startsWith('Recall miss expected record 1 not found'));
+  assert.equal(activity.sql.prepare('SELECT COUNT(*) AS n FROM missed_recalls').get().n,1);
+  const listedTools=(await rpc(memoryWriter,'tools/list',{})).result.tools;
+  assert.ok(listedTools.some(tool=>tool.name==='report_recall_miss'));
+  assert.ok('cues' in listedTools.find(tool=>tool.name==='capture_memory').inputSchema.properties);
   assert.equal((await rpc(memoryWriter,'tools/call',{name:'append_activity',arguments:event})).result.isError,true);
   const context=await rpc(token,'tools/call',{name:'get_activity_context',arguments:{project:event.project}});
   assert.equal(JSON.parse(context.result.content[0].text).activities[0].event_id,event.event_id);

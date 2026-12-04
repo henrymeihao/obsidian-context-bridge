@@ -10,7 +10,7 @@ export const recallSchema=z.object({query:z.string().trim().min(1).max(500),focu
   .refine(v=>!v.from||!v.to||Date.parse(v.from)<=Date.parse(v.to),'Invalid time range');
 export type RecallOptions=z.input<typeof recallSchema>;
 export {queryTerms,relevance} from './recall-query.js';
-import {queryTerms,compileRelevance,candidateTerms,normalizeRecallText,evidenceRarity,statementLines} from './recall-query.js';
+import {queryTerms,compileRelevance,candidateTerms,normalizeRecallText,evidenceRarity,statementLines,contentGrams} from './recall-query.js';
 export const recallLimits={candidatesPerStore:64,noteCandidates:64,sqlTokens:128,candidateTokenBudget:2048,notePreviewChars:512,excerptChars:1000} as const;
 // Opt-in local instrumentation only. No queries, paths, content, credentials or automatic logs.
 export type RecallDiagnostic={stage:string;wallMs:number;count:number};
@@ -26,6 +26,7 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
   const o=recallSchema.parse(raw),db=memoryDB(env),terms=queryTerms(o.query),at=new Date(o.as_of||Date.now()).toISOString();
   const allTokens=candidateTerms(terms).sort((a,b)=>b.weight-a.weight);
   const tokens=allTokens.slice(0,recallLimits.sqlTokens),scoreText=compileRelevance(terms);
+  const cueTerms=contentGrams(terms);
   const candidateLimit=Math.min(recallLimits.candidatesPerStore,Math.max(16,o.limit*4),Math.max(16,Math.floor(recallLimits.candidateTokenBudget/Math.max(1,tokens.length)))),cap=candidateLimit+1;
   const previewChars=/\bphase \d+\b/.test(terms.exact[0]||'')?recallLimits.notePreviewChars:0;
   mark('expand_compile',tokens.length);
@@ -44,10 +45,12 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
   const to=[o.to,o.as_of].filter((date):date is string=>typeof date==='string').map(date=>new Date(date).toISOString()).sort()[0]||'9999';
   const current=o.mode==='current';
   const memoryCurrent=`json_extract(m.payload,'$.valid_from')<=? AND (json_extract(m.payload,'$.valid_until') IS NULL OR json_extract(m.payload,'$.valid_until')>?) AND NOT EXISTS (SELECT 1 FROM personal_memory c WHERE c.vault=m.vault AND c.supersedes=m.memory_id AND json_extract(c.payload,'$.valid_from')<=?)`;
+  // Cues are capture-time retrieval aids: they widen what a memory can be found by, never what it says.
+  const memoryBody="json_extract(m.payload,'$.summary')||' '||json_extract(m.payload,'$.context')||' '||COALESCE(json_extract(m.payload,'$.cues'),'')";
   stage='memory_sql';
-  const memory=await db.prepare(`SELECT m.*,${lexical("json_extract(m.payload,'$.summary')||' '||json_extract(m.payload,'$.context')",'m.topic',"json_extract(m.payload,'$.summary')")} AS lexical FROM personal_memory m WHERE m.vault=? AND ${time('m.occurred_at')}
+  const memory=await db.prepare(`SELECT m.*,${lexical(memoryBody,'m.topic',"json_extract(m.payload,'$.summary')")} AS lexical FROM personal_memory m WHERE m.vault=? AND ${time('m.occurred_at')}
     AND (?='[]' OR m.topic IN (SELECT value FROM json_each(?))) AND (?='[]' OR m.type IN (SELECT value FROM json_each(?))) ${current?'AND '+memoryCurrent:''}
-    ${focus("json_extract(m.payload,'$.summary')||' '||json_extract(m.payload,'$.context')",'m.topic')} AND lexical>0 ORDER BY lexical DESC,m.memory_id LIMIT ${cap}`).bind(JSON.stringify(tokens),env.WEBDAV_ROOT,from,to,JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),JSON.stringify(o.types||[]),JSON.stringify(o.types||[]),...(current?[at,at,at]:[]),...focusParams).all<MemoryRow>();
+    ${focus(memoryBody,'m.topic')} AND lexical>0 ORDER BY lexical DESC,m.memory_id LIMIT ${cap}`).bind(JSON.stringify(tokens),env.WEBDAV_ROOT,from,to,JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),JSON.stringify(o.types||[]),JSON.stringify(o.types||[]),...(current?[at,at,at]:[]),...focusParams).all<MemoryRow>();
   mark('memory_sql',memory.results.length);
   stage='activity_sql';
   const activity= o.types?.length ? {results:[]} : await db.prepare(`SELECT a.*,${lexical("json_extract(a.payload,'$.summary')||' '||json_extract(a.payload,'$.details')","a.project||' '||json_extract(a.payload,'$.task_name')||' '||json_extract(a.payload,'$.project_name')","json_extract(a.payload,'$.summary')")} AS lexical FROM shared_activity a WHERE a.vault=? AND ${time('a.occurred_at')}
@@ -100,12 +103,16 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
   mark('heads_sql',heads.results.length);
   stage='score_candidates';
   for(const r of memory.results.slice(0,candidateLimit)){
-    const v=publicMemory(r),base=scoreText(v.summary+' '+v.context,v.topic);if(!base)continue;
-    const score=base+scoreText(v.summary,v.topic);
+    const v=publicMemory(r),cues=(v.cues||[]).join(' '),base=scoreText(v.summary+' '+v.context+' '+cues,v.topic);if(!base)continue;
+    // A memory's topic is an ASCII slug, so unlike a note it has no title a Chinese question can match.
+    // Cues take that role and are counted like title grams, but only for content grams and only when
+    // at least two agree: a single shared gram or question phrasing must not lift an unrelated memory.
+    const cueText=normalizeRecallText(cues),cueGrams=cueText?cueTerms.filter(gram=>cueText.includes(gram)).length:0;
+    const score=base+scoreText(v.summary,v.topic)+(cueGrams>=2?cueGrams*12:0);
     const lines=renderMemory(r).replace(/\r\n?/g,'\n').split('\n'),line=lines.indexOf('## Summary')+3;
     const conflicting=heads.results.find(h=>h.topic===v.topic&&h.type===v.type);
     const contextLine=lines.indexOf('## Context',line)+3;
-    rankingText.push(v.topic+' '+v.summary+' '+v.context);
+    rankingText.push(v.topic+' '+v.summary+' '+v.context+' '+cues);
     hits.push({kind:'memory',id:v.memory_id,topic:v.topic,type:v.type,summary:v.summary,score,source:sourceReference(v.path,line,line),occurred_at:v.occurred_at,recorded_at:v.recorded_at,evidence:v.evidence,stance:v.stance,vault_synced:v.vault_synced,indexed_at:null,conflict:(conflicting?.n||0)>1,revision:v.revision,source_refs:v.source_refs,
       ...(o.detail==='context'?{context:v.context,...(v.context?{context_source:sourceReference(v.path,contextLine,contextLine+v.context.replace(/\r\n?/g,'\n').split('\n').length-1)}:{})}:{})});
   }

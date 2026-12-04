@@ -160,3 +160,47 @@ test('relevance finds old relevant note past 250 newer unrelated notes; SQL inje
   assert.equal((await recallMemory(f.env,{query:'换职业'})).matches[0].id,'z-old.md');
   assert.equal((await recallMemory(f.env,{query:"' OR 1=1 --"})).matches.length,0);
 });
+
+test('capture-time cues let wording absent from a memory find it, and leave uncued records byte-identical',async()=>{
+  const f=setup();await captureMemory(f.env,base,scopes,f.fetcher);
+  const plain=f.files.get(memoryPath(base.memory_id))!.text;
+  assert.ok(!plain.includes('Recall cues'));
+  assert.equal('cues' in JSON.parse((f.sql.prepare('SELECT payload FROM personal_memory WHERE memory_id=?').get(base.memory_id) as {payload:string}).payload),false);
+  const question='窑炉冷却节奏是怎样的？';
+  const uncued={...base,memory_id:'memory_kiln_plain',topic:'pottery-studio',type:'preference',stance:'confirmed',summary:'烧制釉面作品时坚持慢速降温',context:'虚构测试人物；在陶艺工作室讨论后形成'};
+  await captureMemory(f.env,uncued,scopes,f.fetcher);
+  assert.equal((await recallMemory(f.env,{query:question})).matches.length,0);
+  const cued={...uncued,memory_id:'memory_kiln_cued1',context:'虚构测试人物；另一次讨论后形成',cues:['窑炉冷却节奏','出窑前要等多久','防止开裂的做法']};
+  assert.equal((await captureMemory(f.env,cued,scopes,f.fetcher)).vault_synced,true);
+  const file=f.files.get(memoryPath(cued.memory_id))!.text;
+  assert.ok(file.includes('## Sources\n\n- fixture:explicit-user-discussion\n\n## Recall cues\n\n- 窑炉冷却节奏\n- 出窑前要等多久\n- 防止开裂的做法\n\n> Immutable'));
+  const hits=(await recallMemory(f.env,{query:question,detail:'context'})).matches;
+  assert.deepEqual(hits.map(h=>h.id),[cued.memory_id]);
+  // Cues widen matching only: the cited lines are still the submitted summary and context.
+  assert.equal(file.split('\n')[hits[0].source.startLine-1],cued.summary);
+  assert.equal(file.split('\n')[hits[0].context_source!.startLine-1],cued.context);
+  assert.equal('cues' in hits[0],false);
+  assert.equal((await recallMemory(f.env,{query:question,focus:['冷却节奏']})).matches[0].id,cued.memory_id);
+  const puts=f.puts;await captureMemory(f.env,cued,scopes,f.fetcher);assert.equal(f.puts,puts);
+  for(const cues of [[],Array(9).fill('别名'),['两行\n别名'],[' ']])assert.equal(memorySchema.safeParse({...cued,cues}).success,false);
+});
+
+test('cues act as a title only when two content grams agree, not through shared question phrasing',async()=>{
+  const f=setup(),question='我烧窑的节奏是什么，窑位要不要摆满？';
+  // The diary contains more of the question's words than the cues do, so it wins on body text alone;
+  // the memory's own text shares none.
+  const diary='这个月烧窑三次，节奏各异。开窑前把窑位摆满了，结果很累，要不要摆满还没想好。';
+  f.sql.prepare('INSERT INTO notes(path,content,lower_content,bytes,indexed_at) VALUES(?,?,?,?,?)').run('journal/2026-02.md',diary,diary,diary.length,'2026-02-01T00:00:00Z');
+  const firing={...base,memory_id:'memory_firing_pace',topic:'pottery-studio',type:'preference',stance:'confirmed',summary:'釉面作品坚持慢速降温，宁可少做几件',context:'虚构测试人物'};
+  await captureMemory(f.env,firing,scopes,f.fetcher);
+  assert.deepEqual((await recallMemory(f.env,{query:question})).matches.map(h=>h.id),['journal/2026-02.md']);
+  const cued={...firing,memory_id:'memory_firing_pace2',context:'虚构测试人物；重申',cues:['烧窑节奏','摆满窑位','装窑密度']};
+  await captureMemory(f.env,cued,scopes,f.fetcher);
+  assert.deepEqual((await recallMemory(f.env,{query:question})).matches.map(h=>h.id),[cued.memory_id,'journal/2026-02.md']);
+  // An unrelated memory whose cues share one content gram plus "是什么" gets no title weight.
+  const keyboard={...base,memory_id:'memory_keyboard_01',topic:'writing-tools',type:'preference',stance:'confirmed',summary:'偏好用机械键盘写作',context:'虚构测试人物',cues:['打字的节奏是什么','按键手感']};
+  await captureMemory(f.env,keyboard,scopes,f.fetcher);
+  const ranked=(await recallMemory(f.env,{query:question})).matches.map(h=>h.id);
+  assert.deepEqual(ranked.slice(0,2),[cued.memory_id,'journal/2026-02.md']);
+  assert.ok(ranked.includes(keyboard.memory_id));
+});

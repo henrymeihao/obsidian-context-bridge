@@ -70,7 +70,9 @@ Activity/Memory 读 D1 即时记录，不依赖全文索引。索引停滞不等
 
 必填：`memory_id`（8–100 位 ASCII 字母数字下划线/短横线）、`topic`（2–80 位小写 slug）、`type`、`summary`（单行≤1000）、`agent`、`session_ref`、`source_refs`（1–12 项）、`evidence`、`stance`、`occurred_at`、`valid_from`、`authorization_ref`。时间必须 ISO 带时区；occurred_at 不能是未来的经历。
 
-可选：`context`（≤4000，默认空）、`valid_until`、`supersedes`、`sensitivity`（默认 normal）、`sensitive_authorization_ref`。拒绝未知字段和任意写入路径。
+可选：`context`（≤4000，默认空）、`valid_until`、`supersedes`、`sensitivity`（默认 normal）、`sensitive_authorization_ref`、`cues`（1–8 项，每项单行≤120）。拒绝未知字段和任意写入路径。
+
+`cues` 是写入时补的检索线索，不是证据：主题的其他叫法、日常同义说法、这条记忆能回答的问题，用 summary/context 里没有的措辞。召回时 cues 参与匹配，并在至少两个实词二元组同时命中时按标题权重计分（记忆的 topic 是英文 slug，中文问题无法命中它）；返回的 summary、context 与引用行不含 cues。事件文件在 Sources 之后多一个 `## Recall cues` 小节；没有 cues 的记录，payload、指纹和文件逐字节不变。已有记忆只能通过带 `supersedes` 的新修订补上 cues。
 
 `type`：identity / preference / decision / experience / exploration / working_state。
 
@@ -99,6 +101,21 @@ Activity/Memory 读 D1 即时记录，不依赖全文索引。索引停滞不等
 ```
 
 响应：canonical `memory_id`、`revision`、`deduplicated`、`status=recorded|pending_vault_sync`、`vault_synced`、`views_updated`、`view_conflict`、`path`、`read_available`。D1 已提交而 Vault 尚未验证时，不得声称写入 Obsidian 成功。重复 ID 不同内容、修订竞争或错误证据等通过 MCP `isError` 返回；scope 不足附 `mcp/www_authenticate`。
+
+### report_recall_miss
+
+记录一次真实漏召回：记录确实存在，但 recall_memory 没有返回。必填 `miss_id`、`query`（最初的原话，不要用记录里的词改写）、`expected`（1–5 个应命中的 Vault 相对路径，每个都必须存在：笔记路径、`Agent共享/个人记忆/事件/<memory_id>.md` 或 `Agent共享/活动记录/<event_id>.md`）、`agent`；可选 `answer`（1–5 个取自记录、正确回答必须包含的短语）与 `note`。需要 `context:write:memory` 或 `context:write:activity`。
+
+服务端校验路径存在后，用同一问题跑一次当前召回，把前五条来源路径存为 `returned`，再写入独立的 `missed_recalls` 表（迁移 `0003_missed_recalls.sql`）。这张表不进笔记索引、不镜像到 Vault、不被 recall 读取，所以存下来的问题不会成为它自己的证据。同一 `miss_id` 与 payload 重试幂等；上限 2000 条。
+
+导出为评测题库（题库含私人问题与路径，只能写入被忽略的 `work/`）：
+
+```bash
+npx wrangler d1 execute DB_NAME --remote --json --command "SELECT miss_id,payload,returned,reported_at FROM missed_recalls ORDER BY reported_at,miss_id" > work/misses-d1.json
+npx tsx scripts/export-recall-misses.ts --in work/misses-d1.json --out work/real-miss-cases.json
+```
+
+导出的题目可直接交给 `evaluate-consumption.ts --cases`；评测需要一份包含这些记录的冻结快照。
 
 ### recall_memory
 

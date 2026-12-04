@@ -97,6 +97,11 @@ export function evidenceRarity(terms:ReturnType<typeof queryTerms>,texts:string[
   return corpus.map(text=>weights.reduce((sum,t)=>sum+(hasPhrase(text,t.term)?t.weight:0),0));
 }
 
+// Query bigrams made only of content characters. A bigram of a Chinese question often straddles
+// a function word ("格是", "是什"); such grams say nothing about what the question is about.
+const functionChars=/[的了是什么怎吗呢哪我你他她它们有在和与及对把被这那就都也还很又或而但如何为啊吧嘛]/u;
+export function contentGrams(terms:ReturnType<typeof queryTerms>){return terms.grams.filter(gram=>!questionGrams.has(gram)&&!functionChars.test(gram));}
+
 // Build matchers once per request, not once per term, candidate and source line.
 export function compileRelevance(terms:ReturnType<typeof queryTerms>) {
   const matcher=(raw:string)=>{
