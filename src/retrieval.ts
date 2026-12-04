@@ -92,7 +92,7 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  // it matches the question better than every visible event. Status questions keep the latest state;
  // an explicit mode, type filter or time boundary is never broadened; corrected records stay excluded.
  let earlier:Hit[]=[];
- if(raw.mode===undefined&&!explicitHistory&&!retrospective&&!o.as_of&&!o.types?.length&&intent!=='project-continuation'){
+ if(raw.mode===undefined&&!explicitHistory&&!retrospective&&!o.as_of&&!o.types?.length&&intent!=='project-continuation'&&!o.from&&!o.to){
   const r=await recallMemory(env,{...effective,limit:o.limit},{...candidateExecution,taskHistory:true});
   const visible=[baseline.matches,...bundles].flat(),known=new Set(visible.map(hit=>hit.kind+':'+hit.id));
   const best=Math.max(0,...visible.filter(hit=>hit.kind==='activity').map(hit=>hit.score));

@@ -88,9 +88,11 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
   const notes = root!==env.WEBDAV_ROOT || o.types?.length ? {results:[]} : await readNotes();
   mark(noteReused?'notes_reused':'notes_sql',notes.results.length);
   // A record quoting the whole question sentence holds a saved prompt. The quoted copy is not
-  // evidence; the record is ranked on the rest of its text.
+  // evidence; the record is ranked on the rest of its text. A record that answers the quoted
+  // question right after it keeps the full text: the answer may share no words with the question.
   const sentence=normalizeRecallText(o.query).replace(/[?？]+$/,'').trim(),quoted=/[?？]\s*$/.test(o.query.trim())&&sentence.length>=12?sentence:'';
-  const unquoted=(text:string)=>quoted?normalizeRecallText(text).replaceAll(quoted,' '):normalizeRecallText(text);
+  const answered=(text:string)=>{if(!quoted)return false;const t=normalizeRecallText(text),i=t.indexOf(quoted);return i>=0&&/(?:答|答案|结论|answer)\s*[:：]/i.test(t.slice(i+quoted.length,i+quoted.length+40));};
+  const rankText=(text:string)=>quoted&&!answered(text)?normalizeRecallText(text).replaceAll(quoted,' '):normalizeRecallText(text);
   type Hit={kind:string;id:string;topic:string;type:string;summary:string;score:number;source:ReturnType<typeof sourceReference>;occurred_at:string|null;recorded_at:string|null;evidence:string;stance:string;vault_synced:boolean|null;indexed_at:string|null;conflict:boolean;revision?:number;source_refs?:string[];context?:string;context_source?:ReturnType<typeof sourceReference>};
   const hits:Hit[]=[],rankingText:string[]=[];
   stage='heads_sql';
@@ -107,8 +109,10 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
     hits.push({kind:'memory',id:v.memory_id,topic:v.topic,type:v.type,summary:v.summary,score,source:sourceReference(v.path,line,line),occurred_at:v.occurred_at,recorded_at:v.recorded_at,evidence:v.evidence,stance:v.stance,vault_synced:v.vault_synced,indexed_at:null,conflict:(conflicting?.n||0)>1,revision:v.revision,source_refs:v.source_refs,
       ...(o.detail==='context'?{context:v.context,...(v.context?{context_source:sourceReference(v.path,contextLine,contextLine+v.context.replace(/\r\n?/g,'\n').split('\n').length-1)}:{})}:{})});
   }
-  for(const r of activity.results.slice(0,candidateLimit)){const v=JSON.parse(r.payload),title=r.project+' '+v.task_name+' '+v.project_name,head=normalizeRecallText(title),base=scoreText.normalized(unquoted(v.summary+' '+v.details),head);if(!base)continue;
-    const score=base+scoreText.normalized(unquoted(v.summary),head);
+  for(const r of activity.results.slice(0,candidateLimit)){const v=JSON.parse(r.payload),title=r.project+' '+v.task_name+' '+v.project_name,head=normalizeRecallText(title),body=v.summary+' '+v.details;
+    // The quote rule only demotes: a record matched solely through the quoted question stays, ranked last.
+    const base=scoreText.normalized(rankText(body),head)||(quoted&&scoreText.normalized(normalizeRecallText(body),head)?1:0);if(!base)continue;
+    const score=base+scoreText.normalized(rankText(v.summary),head);
     // Activity renderer places summary after the progress heading; correction adds one metadata line.
     const lines=renderEvent(v,r.recorded_at).split('\n'),line=lines.indexOf('## 进展')+3;
     rankingText.push(title+' '+v.summary+' '+v.details);

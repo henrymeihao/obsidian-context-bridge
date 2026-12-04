@@ -94,3 +94,32 @@ test('career and life reflection preserves both dimensions rather than only a ma
   assert.ok(!constrained.matches.some(hit=>hit.id==='personal/life.md'));
  }finally{f.sql.close();}
 });
+
+test('a question-and-answer record is returned even when the answer shares no words with the question',async()=>{
+ const f=fixture();try{
+  f.sql.prepare("INSERT INTO index_meta VALUES('root','fixture')").run();
+  const common={project:'expo-plan',project_name:'Expo Plan',agent:'fixture',session_ref:'fixture',sources:['fixture'],evidence:'observed_action' as const,kind:'result' as const,status:'completed' as const,occurred_at:'2026-01-01T00:00:00Z'};
+  const query='陶艺展的开幕日期最后定在哪一天？';
+  const shapes:[string,{summary:string;details?:string}][]=[
+   ['expo-qa-marked',{summary:`问：${query}`,details:'答：五月三日。'}],
+   ['expo-qa-details',{summary:query,details:'五月三日。'}],
+   ['expo-qa-inline',{summary:`${query}五月三日。`}],
+   ['expo-qa-other-label',{summary:`${query}最终：五月三日。`}],
+  ];
+  for(const [index,[event_id,body]] of shapes.entries())await appendActivity(f.env,{...common,task_id:`qa-${index}`,task_name:'QA',event_id,...body},f.fetcher);
+  const result=await recallMemory(f.env,{query,limit:5});
+  for(const [event_id] of shapes)assert.ok(result.matches.some(hit=>hit.id===event_id),event_id);
+ }finally{f.sql.close();}
+});
+
+test('an explicit time range keeps the earlier-event lane off',async()=>{
+ const f=fixture();try{
+  f.sql.prepare("INSERT INTO index_meta VALUES('root','fixture')").run();
+  const common={project:'kiln-lab',project_name:'Kiln Lab',agent:'fixture',session_ref:'fixture',sources:['fixture'],evidence:'observed_action' as const,status:'completed' as const};
+  await appendActivity(f.env,{...common,task_id:'firing',task_name:'Firing',event_id:'kiln-glaze-result',occurred_at:'2026-01-01T00:00:00Z',kind:'result',summary:'窑炉第一轮试烧完成，釉面出现针孔，改用慢速降温。'},f.fetcher);
+  await appendActivity(f.env,{...common,task_id:'firing',task_name:'Firing',event_id:'kiln-shelf-progress',occurred_at:'2026-02-01T00:00:00Z',kind:'progress',summary:'窑炉层板已更换，等待排期。'},f.fetcher);
+  const ranged=await retrieveContext(f.env,{query:'窑炉第一轮试烧的釉面出了什么状况？',to:'2026-02-15T00:00:00Z',limit:5},f.fetcher);
+  assert.ok(!ranged.routing.steps.some(step=>step.route==='earlier-task-events'));
+  assert.ok(!ranged.matches.some(hit=>hit.id==='kiln-glaze-result'));
+ }finally{f.sql.close();}
+});
