@@ -18,6 +18,8 @@ const concepts = [
   ['写作','writing'],
   ['学习','learning','study'],
   ['判断','judgment','judgement'],
+  ['人工审查','人工复核','人审','human review'],
+  ['代码审查','代码评审','code review'],
 ] as const;
 const stopWords=new Set(['the','and','for','with','about','what','was','is','my','of','to','in','on','a','an']);
 const questionGrams=new Set(['我为','为什','什么','我之','之前','我以','以前','哪些','怎么','如何','是否','我的','我们','我对','有哪','目前','现在','这次','本次','实际','我觉','觉得','了哪']);
