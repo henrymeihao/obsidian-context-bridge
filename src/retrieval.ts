@@ -119,7 +119,8 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
   const freshness=await readStage('freshness_sql',()=>indexStatus(env));
   if(freshness.root===env.WEBDAV_ROOT){
    const titleQuery=q.replace(/我以前|我过去|我们|我的|为什么|是什么|什么|怎么|哪些|下一步|当初|当时|找一下|帮我|请|关于|这个项目|这篇文章|目前|现在|以前|记录|做到哪里|做到哪|还缺|还没|出发前|要做/g,' ').replace(/\b(?:status|next steps?|current|why)\b/gi,' ').trim()||q;
-   const terms=queryTerms(titleQuery),extra=aliases.filter(a=>a.when.test(q)).flatMap(a=>a.words);
+   // File names are matched on the question's own phrasing; dictionary words would match folder names.
+   const terms=queryTerms(titleQuery,{words:false}),extra=aliases.filter(a=>a.when.test(q)).flatMap(a=>a.words);
    const tokens=candidateTerms({...terms,exact:[...terms.exact,...extra]}).sort((a,b)=>b.weight-a.weight).slice(0,80);
    const focus=candidateTerms({exact:(o.focus||[]).map(s=>s.normalize('NFKC').toLowerCase()),expanded:[],groups:[],grams:[]});
    const focusMatch=(column:string)=>`(CASE WHEN json_extract(value,'$.boundary') THEN (' '||lower(${column})||' ') GLOB ('*[^a-z0-9]'||json_extract(value,'$.term')||'[^a-z0-9]*') ELSE instr(lower(${column}),json_extract(value,'$.term'))>0 END)`;
