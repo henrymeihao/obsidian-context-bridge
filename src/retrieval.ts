@@ -61,7 +61,7 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  // Select evidence lanes from a bounded pool, then apply the caller's final limit.
  const candidateExecution:RecallExecution={retainCandidates:true,noteReads:new Map()};
  const baseline=await recallMemory(env,effective,candidateExecution);steps.push({route:'lexical',query:q,matches:baseline.matches.length});
- const bundles:Hit[][]=[],live:Hit[]=[];
+ const bundles:Hit[][]=[],live:Hit[]=[],strongLive=new Set<string>();
  let anyTruncated=baseline.candidate_truncated;
  let activity:Awaited<ReturnType<typeof getActivityContext>>|undefined;
  const catalogUntil=[o.to,o.as_of,new Date().toISOString()].filter((s):s is string=>!!s).map(s=>new Date(s).toISOString()).sort()[0];
@@ -131,6 +131,9 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
     AND lexical>0 ORDER BY lexical DESC,path LIMIT 33`).bind(JSON.stringify(tokens),JSON.stringify(focus),JSON.stringify(focus),JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),o.from?new Date(o.from).toISOString():'',o.to?new Date(o.to).toISOString():'9999').all<{path:string;modified:string|null;indexed_at:string;lexical:number;bytes:number}>());
    if(rows.results.length>32)anyTruncated=true;
    const score=compileRelevance(terms);
+   // A live read takes its own result slot only when the file name itself covers the question.
+   const nameTerms=[...contentGrams(terms),...terms.exact.filter(t=>/^[a-z][a-z0-9]{2,}$/.test(t))];
+   const namesQuestion=(path:string)=>{const name=normalizeRecallText(path.split('/').at(-1)!.replace(/\.md$/i,''));return nameTerms.filter(t=>/^[a-z0-9]+$/.test(t)?new RegExp(`(?<![a-z0-9])${t}(?![a-z0-9])`).test(name):name.includes(t)).length>=3;};
    const candidates=rows.results.slice(0,32).map(r=>{
     const base=r.path.split('/').at(-1)!.replace(/\.md$/i,'');
     const exactAlias=extra.some(a=>normalizeRecallText(base)===a);
@@ -153,6 +156,7 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
      const literal=(term:string)=>/^[a-z][a-z0-9]*$/.test(term)?new RegExp(`(?<![a-z0-9])${term}(?![a-z0-9])`).test(liveText):liveText.includes(term);
      if(o.focus?.length&&!o.focus.some(s=>literal(s.normalize('NFKC').toLowerCase()))){gaps.push(`Live excerpt did not verify the requested focus: ${row.path}`);continue;}
      if(o.topics?.length&&!o.topics.some(s=>liveText.includes(s))){gaps.push(`Live excerpt did not verify the requested topic: ${row.path}`);continue;}
+     if(namesQuestion(row.path))strongLive.add(row.path);
      live.push({kind:'note',id:row.path,topic:row.path,type:'note',summary:read.text,score:row.rank,source:read.source,occurred_at:row.modified,recorded_at:null,evidence:'source_note',stance:'unclassified',vault_synced:null,indexed_at:row.indexed_at,conflict:false});
      steps.push({route:'live-source',path:row.path,matches:1});
      verifications.push({path:row.path,fetched_at:read.fetchedAt,etag:read.etag,startLine:read.startLine,endLine:read.endLine});
@@ -178,7 +182,7 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  const evidenceGrams=contentGrams(queryTerms(q)).map(term=>({term,weight:100/(1+preferredText.filter(text=>text.includes(term)).length)}));
  const preferredLane=preferred.map((hit,index)=>({hit,identifiers:identifierMatches[index],rank:evidenceGrams.reduce((sum,g)=>sum+(preferredText[index].includes(g.term)?g.weight:0),0)}))
   .sort((a,b)=>(ownerChoice?0:b.identifiers-a.identifiers||b.rank-a.rank)||b.hit.score-a.hit.score||a.hit.id.localeCompare(b.hit.id)).map(v=>v.hit);
- const lanes=intent==='current-source'||intent==='output-material'||(intent==='project-continuation'&&!eligible.length)?[live,...supporting,earlier]:[...(preferredLane.length?[preferredLane]:[]),...supporting,earlier,live];
+ const lanes=intent==='current-source'||intent==='output-material'||(intent==='project-continuation'&&!eligible.length)?[live,...supporting,earlier]:[...(preferredLane.length?[preferredLane]:[]),...supporting,earlier,live.filter(h=>strongLive.has(h.id))];
  const fused=new Map<string,Hit>();
  // Event evidence fills the requested event set before generic notes use remaining slots.
  if(eventEvidence&&preferredKind==='activity')for(const hit of preferredLane.slice(0,o.limit))fused.set(hit.kind+':'+hit.id,hit);
