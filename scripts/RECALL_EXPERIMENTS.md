@@ -46,3 +46,15 @@ Metrics: reports now also give `top1`, `top3` and `mrrAt5` (position of the firs
 Run each ranking diagnostic through `evaluate-consumption.ts --engine bm25-document`, `bm25-passage`, or `rrf-passage`. Use `--snapshot`, `--cases`, `--clock`, a fresh private `--out work/...json`, and a freshly generated `--baseline-report`. Reports are write-once. The default `legacy` engine remains unchanged by these experimental adapters. Full-field reads and scans are intentionally local; their duration is not a production latency measurement.
 
 `local-embedding-probe.mjs --runtime LOCAL_TRANSFORMERS_DIR --model work/models/PINNED_MODEL --out work/NEW_REPORT.json` runs six fictional relevance contrasts. It verifies the quantized weight digest, requires local tokenizer/config files, and disables remote model access. It does not upload private text or invoke a hosted model.
+
+Named-project routing (2026-12-13): an owner question "我的 OCB 召回为什么不好" returned no OCB record in the first five on the frozen snapshot; the top results were notes titled with 为什么 and a note containing 不好. Two routing faults: a project was never matched by its initials, and the OCB history spans two project IDs (`shared-context`, `obsidian-context-bridge`) with the same name, so the multiple-project guard dropped both. Projects are now matched by the initials of a three-word ID or name; projects with identical names form one subject; a resolved subject's evidence leads fusion and the unfocused lexical pass is used only when the subject lane is empty; live reads for a resolved subject require the entity in the path except for current-source and output-material questions; the preferred Activity lane ranks by content grams and keeps only the subject's records.
+
+| Suite | Before | After |
+| --- | --- | --- |
+| Original 30 (tuned) | 90.0% | 91.7% |
+| Reworded 12 (tuned) | 79.2% | 79.2% |
+| Held-out development 28 | 89.3% | 89.3% |
+| Held-out test 28 | 75.0% | 75.0% |
+| OCB probe 3 (written from the complaint) | 66.7%, top1 0 | 100%, top1 1 |
+
+No case lost coverage or provenance. The probe questions were written after reading the failure, so they show the fault is fixed, not a general gain. Rejected on the same evidence: excluding question grams from note title scoring (head grams and rare title grams). It ranked better overall but dropped two tuned cases out of the first five, because a note losing those points lets an equally scored Activity take a note slot.

@@ -3,7 +3,7 @@ import {recallMemory,recallSchema,type RecallOptions,type RecallExecution} from 
 import {getActivityContext} from './activity.js';
 import {readNote,safeParts} from './read.js';
 import {indexStatus,type SearchEnv} from './search.js';
-import {queryTerms,candidateTerms,normalizeRecallText,compileRelevance} from './recall-query.js';
+import {queryTerms,candidateTerms,normalizeRecallText,compileRelevance,contentGrams} from './recall-query.js';
 import {readStage} from './read-diagnostics.js';
 
 export const retrievalSchema=z.object({...recallSchema.shape,mode:z.enum(['current','timeline']).optional(),detail:z.enum(['summary','context']).optional(),strategy:z.enum(['auto','lexical']).default('auto')}).strict()
@@ -26,8 +26,17 @@ function containsEntity(question:string,entity:string){
  const variants=[e,e.replace(/\s+/g,'')];
  return variants.some(v=>new RegExp(`(?<![a-z0-9])${v.replace(/[.*+?^${}()|[\]\\]/g,'\\$&').replace(/ /g,'[\\s_-]+')}(?![a-z0-9])`,'i').test(q));
 }
+// Owners name long projects by initials ("OCB" for obsidian-context-bridge). Three words minimum:
+// a two-letter initialism collides with ordinary words.
+function initialism(entity:string){
+ const words=normalizeRecallText(entity).split(/[\s_-]+/).filter(Boolean);
+ return words.length>=3&&words.every(w=>/^[a-z]/.test(w))?words.map(w=>w[0]).join(''):'';
+}
+function namesProject(question:string,project:{project:string;name:string}){
+ return [project.project,project.name].some(e=>containsEntity(question,e)||!!initialism(e)&&containsEntity(question,initialism(e)));
+}
 function focusFor(project:{project:string;name:string}){
- return [...new Set([project.project,project.project.replace(/[-_]/g,' '),project.project.replace(/[-_]/g,''),project.name])].filter(s=>s.length>=2&&s.length<=80).slice(0,8);
+ return [...new Set([project.project,project.project.replace(/[-_]/g,' '),project.project.replace(/[-_]/g,''),project.name,initialism(project.project)])].filter(s=>s.length>=2&&s.length<=80).slice(0,8);
 }
 
 // Deterministic server-side orchestration, not an LLM planner or a semantic index.
@@ -58,17 +67,21 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  const catalogUntil=[o.to,o.as_of,new Date().toISOString()].filter((s):s is string=>!!s).map(s=>new Date(s).toISOString()).sort()[0];
  const projects=o.types?.length?{results:[]}:await readStage('project_catalog_sql',()=>db.prepare(`SELECT project,json_extract(payload,'$.project_name') AS name,MAX(occurred_at) AS latest FROM shared_activity WHERE vault=? AND occurred_at>=? AND occurred_at<=? GROUP BY project ORDER BY latest DESC LIMIT 201`).bind(env.WEBDAV_ROOT,o.from?new Date(o.from).toISOString():'',catalogUntil).all<{project:string;name:string;latest:string}>());
  if(projects.results.length>200)gaps.push('Project discovery was capped at the 200 most recent projects.');
- const named=projects.results.slice(0,200).filter(p=>containsEntity(q,p.project)||containsEntity(q,p.name));
+ const named=projects.results.slice(0,200).filter(p=>namesProject(q,p));
  const eligible=named.filter(p=>!o.topics?.length||o.topics.includes(p.project));
- if(named.length>1)gaps.push('Multiple projects were named; no single current project was silently selected.');
+ // A renamed project keeps its old ID, so one subject can span IDs; identical names are one subject.
+ const sameSubject=eligible.length>1&&new Set(eligible.map(p=>normalizeRecallText(p.name||p.project))).size===1;
+ const subject=eligible.length===1||sameSubject?eligible:[],subjectFocus=[...new Set(subject.flatMap(focusFor))].slice(0,8);
+ if(named.length>1&&!sameSubject)gaps.push('Multiple projects were named; no single current project was silently selected.');
+ if(sameSubject)gaps.push('Projects sharing one name were treated as one subject; Activity context reads the most recent of them.');
  const follow=async(probe:RecallOptions,route:string)=>{
   const r=await recallMemory(env,{...effective,...probe,limit:o.limit},candidateExecution);
   bundles.push(r.matches);anyTruncated ||= r.candidate_truncated;steps.push({route,query:probe.query,matches:r.matches.length});return r;
  };
  // An explicit focus/type/topic/time scope is never broadened by a route.
- if(eligible.length===1&&!o.types?.length&&!retrospective&&intent!=='preference-recall'){
-  const project=eligible[0];
-  await follow({query:q,focus:o.focus||focusFor(project)},'project-entity');
+ if(subject.length&&!o.types?.length&&!retrospective&&intent!=='preference-recall'){
+  const project=subject[0];
+  await follow({query:q,focus:o.focus||subjectFocus},'project-entity');
   if(intent==='project-continuation'&&!o.focus?.length&&!o.from&&!o.to&&!o.as_of&&(o.mode??'current')==='current'){
    activity=await getActivityContext(env,{project:project.project,days:90,limit:6});
    steps.push({route:'live-activity',project:project.project,matches:activity.tasks.length});
@@ -129,7 +142,7 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
    // For unconstrained project continuation only live-read notes naming the resolved entity.
    const asciiEntities=[...titleQuery.matchAll(/\b[A-Za-z][A-Za-z0-9]*(?:[-_ ][A-Za-z0-9]+){0,3}/g)].map(m=>m[0].trim()).filter(s=>s.length>=3&&! /^(?:next step|current status|resume work|status|why|writing)$/i.test(s));
    const selected=candidates.filter(r=>!backup.test(r.path)
-    &&(eligible.length!==1||intent!=='project-continuation'||focusFor(eligible[0]).some(e=>containsEntity(r.path,e)))
+    &&(!subject.length||intent==='current-source'||intent==='output-material'||subjectFocus.some(e=>containsEntity(r.path,e)))
     &&(eligible.length||intent!=='project-continuation'||!asciiEntities.length||asciiEntities.some(e=>containsEntity(r.path,e)))).slice(0,2);
    for(const row of selected){
     if(row.bytes>256*1024){gaps.push(`Automatic live read skipped for oversized source; indexed evidence retained: ${row.path}`);continue;}
@@ -150,18 +163,19 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  }
  // Rank fusion is lane-aware: verified current entries lead source questions;
  // focused project evidence leads project questions; broad discovery is a fallback.
- const supporting=explicitHistory||retrospective?[baseline.matches,...bundles]:bundles.some(b=>b.length)?bundles:[baseline.matches];
+ // A named project's own evidence leads; the unfocused lexical pass fills remaining slots.
+ const supporting=explicitHistory||retrospective?(subject.length&&bundles.some(b=>b.length)?bundles:[baseline.matches,...bundles]):bundles.some(b=>b.length)?bundles:[baseline.matches];
  const ownerJudgment=/我.*(?:判断|观点|看法|认为|重视|强调|取舍)|我的.*(?:原则|观点|立场)|为什么我|为何我/i.test(q);
- const preferredKind=intent==='retrospective'||intent==='decision-history'&&ownerJudgment?'memory':ownerChoice||eventEvidence||intent==='decision-history'&&eligible.length===1?'activity':null;
+ const preferredKind=intent==='retrospective'||intent==='decision-history'&&ownerJudgment?'memory':ownerChoice||eventEvidence||intent==='decision-history'&&subject.length?'activity':null;
  const preferred:Hit[]=[],preferredIds=new Set<string>();
- for(const hit of supporting.flat())if(hit.kind===preferredKind&&['user_statement','observed_action'].includes(hit.evidence)&&!preferredIds.has(hit.id)){
+ for(const hit of supporting.flat())if(hit.kind===preferredKind&&(!subject.length||hit.kind!=='activity'||subject.some(p=>p.project===hit.topic))&&['user_statement','observed_action'].includes(hit.evidence)&&!preferredIds.has(hit.id)){
   preferredIds.add(hit.id);preferred.push(hit);
  }
  const preferredText=preferred.map(h=>normalizeRecallText(h.summary+' '+(h.context||'')+' '+h.topic));
  const identifiers=queryTerms(q).exact.filter(term=>/^[a-z][a-z0-9]*\d[a-z0-9]*$/.test(term))
   .map(term=>new RegExp(`(?<![a-z0-9])${term}(?![a-z0-9])`,'u'));
  const identifierMatches=preferredText.map(text=>identifiers.filter(pattern=>pattern.test(text)).length);
- const evidenceGrams=queryTerms(q).grams.map(term=>({term,weight:100/(1+preferredText.filter(text=>text.includes(term)).length)}));
+ const evidenceGrams=contentGrams(queryTerms(q)).map(term=>({term,weight:100/(1+preferredText.filter(text=>text.includes(term)).length)}));
  const preferredLane=preferred.map((hit,index)=>({hit,identifiers:identifierMatches[index],rank:evidenceGrams.reduce((sum,g)=>sum+(preferredText[index].includes(g.term)?g.weight:0),0)}))
   .sort((a,b)=>(ownerChoice?0:b.identifiers-a.identifiers||b.rank-a.rank)||b.hit.score-a.hit.score||a.hit.id.localeCompare(b.hit.id)).map(v=>v.hit);
  const lanes=intent==='current-source'||intent==='output-material'||(intent==='project-continuation'&&!eligible.length)?[live,...supporting,earlier]:[...(preferredLane.length?[preferredLane]:[]),...supporting,earlier,live];
@@ -171,7 +185,7 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  for(let rank=0;rank<o.limit;rank++)for(const lane of lanes){const hit=lane[rank];if(hit){const key=hit.kind+':'+hit.id;if(!fused.has(key))fused.set(key,live.find(h=>h.id===hit.id)||hit);}}
  const matches=[...fused.values()].slice(0,o.limit);
  const compactActivity=activity?{
-  project:eligible[0].project,fetched_at:activity.fetched_at,window_start:activity.window_start,
+  project:subject[0].project,fetched_at:activity.fetched_at,window_start:activity.window_start,
   tasks:activity.tasks.slice(0,12).map(t=>({event_id:t.event_id,task_id:t.task_id,status:t.status,evidence:t.evidence,summary:t.summary,details:t.details?.slice(0,1600),next_step:t.next_step,path:t.path,occurred_at:t.occurred_at,vault_synced:t.vault_synced})),
   recent:activity.activities.map(t=>({event_id:t.event_id,kind:t.kind,status:t.status,evidence:t.evidence,summary:t.summary,next_step:t.next_step,path:t.path,occurred_at:t.occurred_at})),
   truncated:activity.tasks.length>12||!!activity.next_cursor,pending_vault_sync:activity.pending_vault_sync,last_sync_error:activity.last_sync_error,
