@@ -61,7 +61,7 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  // Select evidence lanes from a bounded pool, then apply the caller's final limit.
  const candidateExecution:RecallExecution={retainCandidates:true,noteReads:new Map()};
  const baseline=await recallMemory(env,effective,candidateExecution);steps.push({route:'lexical',query:q,matches:baseline.matches.length});
- const bundles:Hit[][]=[],live:Hit[]=[];
+ const bundles:Hit[][]=[],live:Hit[]=[],strongLive=new Set<string>();
  let anyTruncated=baseline.candidate_truncated;
  let activity:Awaited<ReturnType<typeof getActivityContext>>|undefined;
  const catalogUntil=[o.to,o.as_of,new Date().toISOString()].filter((s):s is string=>!!s).map(s=>new Date(s).toISOString()).sort()[0];
@@ -119,7 +119,8 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
   const freshness=await readStage('freshness_sql',()=>indexStatus(env));
   if(freshness.root===env.WEBDAV_ROOT){
    const titleQuery=q.replace(/我以前|我过去|我们|我的|为什么|是什么|什么|怎么|哪些|下一步|当初|当时|找一下|帮我|请|关于|这个项目|这篇文章|目前|现在|以前|记录|做到哪里|做到哪|还缺|还没|出发前|要做/g,' ').replace(/\b(?:status|next steps?|current|why)\b/gi,' ').trim()||q;
-   const terms=queryTerms(titleQuery),extra=aliases.filter(a=>a.when.test(q)).flatMap(a=>a.words);
+   // File names are matched on the question's own phrasing; dictionary words would match folder names.
+   const terms=queryTerms(titleQuery,{words:false}),extra=aliases.filter(a=>a.when.test(q)).flatMap(a=>a.words);
    const tokens=candidateTerms({...terms,exact:[...terms.exact,...extra]}).sort((a,b)=>b.weight-a.weight).slice(0,80);
    const focus=candidateTerms({exact:(o.focus||[]).map(s=>s.normalize('NFKC').toLowerCase()),expanded:[],groups:[],grams:[]});
    const focusMatch=(column:string)=>`(CASE WHEN json_extract(value,'$.boundary') THEN (' '||lower(${column})||' ') GLOB ('*[^a-z0-9]'||json_extract(value,'$.term')||'[^a-z0-9]*') ELSE instr(lower(${column}),json_extract(value,'$.term'))>0 END)`;
@@ -131,6 +132,9 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
     AND lexical>0 ORDER BY lexical DESC,path LIMIT 33`).bind(JSON.stringify(tokens),JSON.stringify(focus),JSON.stringify(focus),JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),o.from?new Date(o.from).toISOString():'',o.to?new Date(o.to).toISOString():'9999').all<{path:string;modified:string|null;indexed_at:string;lexical:number;bytes:number}>());
    if(rows.results.length>32)anyTruncated=true;
    const score=compileRelevance(terms);
+   // A live read takes its own result slot only when the file name itself covers the question.
+   const nameTerms=[...contentGrams(terms),...terms.exact.filter(t=>/^[a-z][a-z0-9]{2,}$/.test(t))];
+   const namesQuestion=(path:string)=>{const name=normalizeRecallText(path.split('/').at(-1)!.replace(/\.md$/i,''));return nameTerms.filter(t=>/^[a-z0-9]+$/.test(t)?new RegExp(`(?<![a-z0-9])${t}(?![a-z0-9])`).test(name):name.includes(t)).length>=3;};
    const candidates=rows.results.slice(0,32).map(r=>{
     const base=r.path.split('/').at(-1)!.replace(/\.md$/i,'');
     const exactAlias=extra.some(a=>normalizeRecallText(base)===a);
@@ -153,6 +157,7 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
      const literal=(term:string)=>/^[a-z][a-z0-9]*$/.test(term)?new RegExp(`(?<![a-z0-9])${term}(?![a-z0-9])`).test(liveText):liveText.includes(term);
      if(o.focus?.length&&!o.focus.some(s=>literal(s.normalize('NFKC').toLowerCase()))){gaps.push(`Live excerpt did not verify the requested focus: ${row.path}`);continue;}
      if(o.topics?.length&&!o.topics.some(s=>liveText.includes(s))){gaps.push(`Live excerpt did not verify the requested topic: ${row.path}`);continue;}
+     if(namesQuestion(row.path))strongLive.add(row.path);
      live.push({kind:'note',id:row.path,topic:row.path,type:'note',summary:read.text,score:row.rank,source:read.source,occurred_at:row.modified,recorded_at:null,evidence:'source_note',stance:'unclassified',vault_synced:null,indexed_at:row.indexed_at,conflict:false});
      steps.push({route:'live-source',path:row.path,matches:1});
      verifications.push({path:row.path,fetched_at:read.fetchedAt,etag:read.etag,startLine:read.startLine,endLine:read.endLine});
@@ -165,6 +170,13 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  // focused project evidence leads project questions; broad discovery is a fallback.
  // A named project's own evidence leads; the unfocused lexical pass fills remaining slots.
  const supporting=explicitHistory||retrospective?(subject.length&&bundles.some(b=>b.length)?bundles:[baseline.matches,...bundles]):bundles.some(b=>b.length)?bundles:[baseline.matches];
+ // Present-state questions about the owner rarely name a record; recent submitted evidence is the
+ // nearest proxy for "now". Note modification times reflect vault reorganisation, so notes are excluded.
+ const presentState=/现在|目前|当前|最近|近期|下一步|接下来|最新|\b(?:now|currently|recent(?:ly)?|lately|latest|next steps?)\b/i.test(q)&&!explicitHistory&&!retrospective;
+ const recentFloor=Date.now()-30*864e5;
+ const recent=presentState&&!subject.length&&!o.as_of&&!o.to&&!o.types?.length
+  ?baseline.matches.filter(h=>h.kind!=='note'&&!!h.occurred_at&&Date.parse(h.occurred_at)>=recentFloor).sort((a,b)=>b.score-a.score||a.id.localeCompare(b.id)):[];
+ if(recent.length)steps.push({route:'recent-evidence',query:q,matches:recent.length});
  const ownerJudgment=/我.*(?:判断|观点|看法|认为|重视|强调|取舍)|我的.*(?:原则|观点|立场)|为什么我|为何我/i.test(q);
  const preferredKind=intent==='retrospective'||intent==='decision-history'&&ownerJudgment?'memory':ownerChoice||eventEvidence||intent==='decision-history'&&subject.length?'activity':null;
  const preferred:Hit[]=[],preferredIds=new Set<string>();
@@ -178,7 +190,7 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  const evidenceGrams=contentGrams(queryTerms(q)).map(term=>({term,weight:100/(1+preferredText.filter(text=>text.includes(term)).length)}));
  const preferredLane=preferred.map((hit,index)=>({hit,identifiers:identifierMatches[index],rank:evidenceGrams.reduce((sum,g)=>sum+(preferredText[index].includes(g.term)?g.weight:0),0)}))
   .sort((a,b)=>(ownerChoice?0:b.identifiers-a.identifiers||b.rank-a.rank)||b.hit.score-a.hit.score||a.hit.id.localeCompare(b.hit.id)).map(v=>v.hit);
- const lanes=intent==='current-source'||intent==='output-material'||(intent==='project-continuation'&&!eligible.length)?[live,...supporting,earlier]:[...(preferredLane.length?[preferredLane]:[]),...supporting,earlier,live];
+ const lanes=intent==='current-source'||intent==='output-material'||(intent==='project-continuation'&&!eligible.length)?[live,recent,...supporting,earlier]:[...(preferredLane.length?[preferredLane]:[]),recent,...supporting,earlier,live.filter(h=>strongLive.has(h.id))];
  const fused=new Map<string,Hit>();
  // Event evidence fills the requested event set before generic notes use remaining slots.
  if(eventEvidence&&preferredKind==='activity')for(const hit of preferredLane.slice(0,o.limit))fused.set(hit.kind+':'+hit.id,hit);
