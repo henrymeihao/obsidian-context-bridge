@@ -8,6 +8,8 @@ export const evaluationCases=z.array(z.object({
  // (even empty) declares the relevance labels complete. answer: phrases the returned excerpts must contain,
  // one group per required fact, alternatives inside a group.
  relevant:z.array(nonempty).optional(),
+ // wordings: alternative wordings a calling assistant supplied with the question.
+ wordings:z.array(nonempty).max(8).optional(),
  answer:z.array(z.array(nonempty).min(1)).min(1).optional(),
 }).passthrough()).min(1).refine(rows=>new Set(rows.map(r=>r.id)).size===rows.length,'Case IDs must be unique');
 export type EvaluationCase=z.infer<typeof evaluationCases>[number];
@@ -51,11 +53,11 @@ export function scoreCase(question:EvaluationCase,attempt:EvaluationAttempt,veri
   provenance,routing:result.routing??null,attempt};
 }
 
-export async function evaluateQuestions(questions:EvaluationCase[],invoke:(request:{query:string;limit:5})=>Promise<unknown>,verify?:Verify){
+export async function evaluateQuestions(questions:EvaluationCase[],invoke:(request:{query:string;limit:5;wordings?:string[]})=>Promise<unknown>,verify?:Verify){
  const rows:ScoredCase[]=[];
  for(const question of questions){
   let attempt:EvaluationAttempt;
-  try{attempt={status:'returned',result:await invoke({query:question.query,limit:5})};}
+  try{attempt={status:'returned',result:await invoke({query:question.query,limit:5,...(question.wordings?{wordings:question.wordings}:{})})};}
   catch(error){attempt={status:'error',message:error instanceof Error?error.message:'Invocation failed'};}
   rows.push(scoreCase(question,attempt,verify));
  }

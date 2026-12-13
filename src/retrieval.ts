@@ -170,6 +170,13 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  // focused project evidence leads project questions; broad discovery is a fallback.
  // A named project's own evidence leads; the unfocused lexical pass fills remaining slots.
  const supporting=explicitHistory||retrospective?(subject.length&&bundles.some(b=>b.length)?bundles:[baseline.matches,...bundles]):bundles.some(b=>b.length)?bundles:[baseline.matches];
+ // Present-state questions about the owner rarely name a record; recent submitted evidence is the
+ // nearest proxy for "now". Note modification times reflect vault reorganisation, so notes are excluded.
+ const presentState=/现在|目前|当前|最近|近期|下一步|接下来|最新|\b(?:now|currently|recent(?:ly)?|lately|latest|next steps?)\b/i.test(q)&&!explicitHistory&&!retrospective;
+ const recentFloor=Date.now()-30*864e5;
+ const recent=presentState&&!subject.length&&!o.as_of&&!o.to&&!o.types?.length
+  ?baseline.matches.filter(h=>h.kind!=='note'&&!!h.occurred_at&&Date.parse(h.occurred_at)>=recentFloor).sort((a,b)=>b.score-a.score||a.id.localeCompare(b.id)):[];
+ if(recent.length)steps.push({route:'recent-evidence',query:q,matches:recent.length});
  const ownerJudgment=/我.*(?:判断|观点|看法|认为|重视|强调|取舍)|我的.*(?:原则|观点|立场)|为什么我|为何我/i.test(q);
  const preferredKind=intent==='retrospective'||intent==='decision-history'&&ownerJudgment?'memory':ownerChoice||eventEvidence||intent==='decision-history'&&subject.length?'activity':null;
  const preferred:Hit[]=[],preferredIds=new Set<string>();
@@ -183,7 +190,7 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  const evidenceGrams=contentGrams(queryTerms(q)).map(term=>({term,weight:100/(1+preferredText.filter(text=>text.includes(term)).length)}));
  const preferredLane=preferred.map((hit,index)=>({hit,identifiers:identifierMatches[index],rank:evidenceGrams.reduce((sum,g)=>sum+(preferredText[index].includes(g.term)?g.weight:0),0)}))
   .sort((a,b)=>(ownerChoice?0:b.identifiers-a.identifiers||b.rank-a.rank)||b.hit.score-a.hit.score||a.hit.id.localeCompare(b.hit.id)).map(v=>v.hit);
- const lanes=intent==='current-source'||intent==='output-material'||(intent==='project-continuation'&&!eligible.length)?[live,...supporting,earlier]:[...(preferredLane.length?[preferredLane]:[]),...supporting,earlier,live.filter(h=>strongLive.has(h.id))];
+ const lanes=intent==='current-source'||intent==='output-material'||(intent==='project-continuation'&&!eligible.length)?[live,recent,...supporting,earlier]:[...(preferredLane.length?[preferredLane]:[]),recent,...supporting,earlier,live.filter(h=>strongLive.has(h.id))];
  const fused=new Map<string,Hit>();
  // Event evidence fills the requested event set before generic notes use remaining slots.
  if(eventEvidence&&preferredKind==='activity')for(const hit of preferredLane.slice(0,o.limit))fused.set(hit.kind+':'+hit.id,hit);

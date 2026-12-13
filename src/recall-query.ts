@@ -59,7 +59,7 @@ function hasPhrase(text:string,phrase:string):boolean {
 // every fragment alike. Dictionary words (minus question and function words) score like exact terms;
 // runs of single non-function characters are joined, so a word missing from the dictionary
 // ("调研" segmented as 调/研) is still kept.
-const hanStopWords=new Set(['什么','怎么','怎样','如何','为什么','为何','哪些','哪个','哪里','是否','是不是','有没有','要不要','现在','目前','当前','最近','之前','以前','以后','后来','当时','当初','最后','一下','一次','一个','一些','可以','也可以','需要','关于','我们','我的','帮我','看看','多少','这个','那个','这些','那些','已经','还是','或者','以及','因为','所以','然后','但是','时候','具体','主要','进行','做了','我有','有哪些','觉得','应该','只是','就是','可能','事情','东西','方面']);
+const hanStopWords=new Set(['什么','怎么','怎样','如何','为什么','为何','哪些','哪个','哪里','是否','是不是','有没有','要不要','现在','目前','当前','最近','之前','以前','以后','后来','当时','当初','最后','一下','一次','一个','一些','可以','也可以','需要','关于','我们','我的','帮我','看看','多少','这个','那个','这些','那些','已经','还是','或者','以及','因为','所以','然后','但是','时候','具体','主要','进行','做了','我有','有哪些','觉得','应该','只是','就是','可能','事情','东西','方面','下一步','接下来']);
 const segmenter=typeof Intl.Segmenter==='function'?new Intl.Segmenter('zh',{granularity:'word'}):null;
 function hanWords(text:string){
   const words=new Set<string>();if(!segmenter)return words;
@@ -73,7 +73,7 @@ function hanWords(text:string){
   }
   return words;
 }
-export function queryTerms(query:string,{words=true}:{words?:boolean}={}) {
+export function queryTerms(query:string,{words=true,wordings=[]}:{words?:boolean;wordings?:string[]}={}) {
   const normalized=normalizeRecallText(query),surface=query.normalize('NFKC').toLowerCase();
   const exact=new Set<string>([normalized,surface].filter(Boolean));
   for(const word of normalized.match(/[a-z0-9]+|[\p{Script=Han}]+/gu)||[])
@@ -89,14 +89,16 @@ export function queryTerms(query:string,{words=true}:{words?:boolean}={}) {
   const expanded=[...new Set(groups.flat())].filter(s=>!exact.has(s));
   const grams=new Set<string>();
   for(const run of normalized.match(/[\p{Script=Han}]+/gu)||[])for(let i=0;i<run.length-1;i++)grams.add(run.slice(i,i+2));
-  return {exact:[...exact].slice(0,40),words:words?[...hanWords(normalized)].filter(w=>!exact.has(w)).slice(0,24):[],expanded:expanded.slice(0,100),groups,
+  const own=words?[...hanWords(normalized)].filter(w=>!exact.has(w)).slice(0,24):[];
+  return {exact:[...exact].slice(0,40),words:own,
+    wordings:[...new Set(wordings.map(normalizeRecallText))].filter(w=>w.length>=2&&!exact.has(w)&&!own.includes(w)).slice(0,8),expanded:expanded.slice(0,100),groups,
     grams:[...grams].filter(s=>!exact.has(s)).slice(0,40)};
 }
 // Dictionary words select candidates like bigrams: weighted higher, a word naming a folder lifts
 // every note filed under it past the per-store candidate limit.
-export function candidateTerms(terms:Omit<ReturnType<typeof queryTerms>,'words'>&{words?:string[]}) {
+export function candidateTerms(terms:Omit<ReturnType<typeof queryTerms>,'words'|'wordings'>&{words?:string[];wordings?:string[]}) {
   const weights=new Map<string,number>();
-  for(const [words,weight] of [[terms.grams,1],[terms.words||[],1],[terms.expanded,2],[terms.exact,8]] as const)
+  for(const [words,weight] of [[terms.grams,1],[terms.words||[],1],[terms.wordings||[],2],[terms.expanded,2],[terms.exact,8]] as const)
     for(const term of words){weights.set(term,weight);
       // Fullwidth ASCII source text must reach the candidate set before JS NFKC scoring.
       if(/^[\x20-\x7e]+$/.test(term))for(const spelling of [term,term.toUpperCase()])
@@ -132,7 +134,7 @@ export function compileRelevance(terms:ReturnType<typeof queryTerms>) {
     const re=new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`,'u');
     return (s:string)=>re.test(s);
   };
-  const exact=[...terms.exact,...terms.words].map(raw=>({word:normalizeRecallText(raw),has:matcher(raw)}));
+  const exact=[...terms.exact,...terms.words,...terms.wordings].map(raw=>({word:normalizeRecallText(raw),has:matcher(raw)}));
   const groups=terms.groups.map(g=>({generic:genericConcepts.has(g[0]),has:g.map(matcher)}));
   const stages=(s:string)=>[...s.matchAll(/\bphase (\d+)\b/g)].map(m=>m[1]);
   const requested=stages(terms.exact[0]||'');
