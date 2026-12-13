@@ -1,5 +1,5 @@
 import {z} from 'zod';
-import {recallMemory,recallSchema,type RecallOptions,type RecallExecution} from './recall.js';
+import {recallMemory,recallSchema,recallLimits,type RecallOptions,type RecallExecution} from './recall.js';
 import {getActivityContext} from './activity.js';
 import {readNote,safeParts} from './read.js';
 import {indexStatus,type SearchEnv} from './search.js';
@@ -32,11 +32,22 @@ function initialism(entity:string){
  const words=normalizeRecallText(entity).split(/[\s_-]+/).filter(Boolean);
  return words.length>=3&&words.every(w=>/^[a-z]/.test(w))?words.map(w=>w[0]).join(''):'';
 }
-function namesProject(question:string,project:{project:string;name:string}){
- return [project.project,project.name].some(e=>containsEntity(question,e)||!!initialism(e)&&containsEntity(question,initialism(e)));
+function parseAliases(value:string|null){
+ if(!value)return [];
+ try{
+  const parsed:unknown=JSON.parse(value);
+  return Array.isArray(parsed)?parsed.filter((item):item is string=>typeof item==='string'):[];
+ }catch{return [];}
 }
-function focusFor(project:{project:string;name:string}){
- return [...new Set([project.project,project.project.replace(/[-_]/g,' '),project.project.replace(/[-_]/g,''),project.name,initialism(project.project)])].filter(s=>s.length>=2&&s.length<=80).slice(0,8);
+function namesProject(question:string,project:{project:string;name:string;aliases:string[]}){
+ return [project.project,project.name,...project.aliases].some(e=>containsEntity(question,e)||!!initialism(e)&&containsEntity(question,initialism(e)));
+}
+function matchesProjectInitialism(question:string,project:{project:string}){
+ const id=initialism(project.project);
+ return !!id&&containsEntity(question,id);
+}
+function focusFor(project:{project:string;name:string;aliases:string[]}){
+ return [...new Set([project.project,project.project.replace(/[-_]/g,' '),project.project.replace(/[-_]/g,''),project.name,...project.aliases,initialism(project.project)])].filter(s=>s.length>=2&&s.length<=80).slice(0,8);
 }
 
 // Deterministic server-side orchestration, not an LLM planner or a semantic index.
@@ -65,23 +76,32 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  let anyTruncated=baseline.candidate_truncated;
  let activity:Awaited<ReturnType<typeof getActivityContext>>|undefined;
  const catalogUntil=[o.to,o.as_of,new Date().toISOString()].filter((s):s is string=>!!s).map(s=>new Date(s).toISOString()).sort()[0];
- const projects=o.types?.length?{results:[]}:await readStage('project_catalog_sql',()=>db.prepare(`SELECT project,json_extract(payload,'$.project_name') AS name,MAX(occurred_at) AS latest FROM shared_activity WHERE vault=? AND occurred_at>=? AND occurred_at<=? GROUP BY project ORDER BY latest DESC LIMIT 201`).bind(env.WEBDAV_ROOT,o.from?new Date(o.from).toISOString():'',catalogUntil).all<{project:string;name:string;latest:string}>());
+ const projectsRaw=o.types?.length?{results:[]}:await readStage('project_catalog_sql',()=>db.prepare(`SELECT project,json_extract(payload,'$.project_name') AS name,json_extract(payload,'$.aliases') AS aliases,MAX(occurred_at) AS latest FROM shared_activity WHERE vault=? AND occurred_at>=? AND occurred_at<=? GROUP BY project ORDER BY latest DESC LIMIT 201`).bind(env.WEBDAV_ROOT,o.from?new Date(o.from).toISOString():'',catalogUntil).all<{project:string;name:string;aliases:string|null;latest:string}>());
+ const projects={results:projectsRaw.results.map(project=>({...project,aliases:parseAliases(project.aliases)}))};
  if(projects.results.length>200)gaps.push('Project discovery was capped at the 200 most recent projects.');
  const named=projects.results.slice(0,200).filter(p=>namesProject(q,p));
- const eligible=named.filter(p=>!o.topics?.length||o.topics.includes(p.project));
+ const initialismMatches=named.filter(p=>matchesProjectInitialism(q,p));
+ const resolvedNamed=initialismMatches.length===1
+  ?[...initialismMatches,...named.filter(p=>p!==initialismMatches[0]&&normalizeRecallText(p.name||p.project)===normalizeRecallText(initialismMatches[0].name||initialismMatches[0].project))]
+  :named;
+ const eligible=resolvedNamed.filter(p=>!o.topics?.length||o.topics.includes(p.project));
  // A renamed project keeps its old ID, so one subject can span IDs; identical names are one subject.
  const sameSubject=eligible.length>1&&new Set(eligible.map(p=>normalizeRecallText(p.name||p.project))).size===1;
- const subject=eligible.length===1||sameSubject?eligible:[],subjectFocus=[...new Set(subject.flatMap(focusFor))].slice(0,8);
- if(named.length>1&&!sameSubject)gaps.push('Multiple projects were named; no single current project was silently selected.');
+ const subject=eligible.length===1||sameSubject?[...eligible].sort((a,b)=>Number(matchesProjectInitialism(q,b))-Number(matchesProjectInitialism(q,a))):[],subjectFocus=[...new Set(subject.flatMap(focusFor))].slice(0,8);
+ if(resolvedNamed.length>1&&!sameSubject)gaps.push('Multiple projects were named; no single current project was silently selected.');
  if(sameSubject)gaps.push('Projects sharing one name were treated as one subject; Activity context reads the most recent of them.');
- const follow=async(probe:RecallOptions,route:string)=>{
-  const r=await recallMemory(env,{...effective,...probe,limit:o.limit},candidateExecution);
+ const follow=async(probe:RecallOptions,route:string,execution:RecallExecution=candidateExecution)=>{
+  const r=await recallMemory(env,{...effective,...probe,limit:o.limit},execution);
   bundles.push(r.matches);anyTruncated ||= r.candidate_truncated;steps.push({route,query:probe.query,matches:r.matches.length});return r;
  };
  // An explicit focus/type/topic/time scope is never broadened by a route.
  if(subject.length&&!o.types?.length&&!retrospective&&intent!=='preference-recall'){
   const project=subject[0];
-  await follow({query:q,focus:o.focus||subjectFocus},'project-entity');
+  if(initialismMatches.length===1&&subject.length>1&&!o.topics?.length){
+    for(const namedProject of subject){
+    await follow({query:`${q} ${namedProject.project} ${namedProject.name}`,topics:[namedProject.project],focus:o.focus||subjectFocus},namedProject===project?'project-entity':'legacy-project-entity',{...candidateExecution,candidateLimit:recallLimits.candidatesPerStore});
+   }
+  }else await follow({query:q,focus:o.focus||subjectFocus},'project-entity',{...candidateExecution,candidateLimit:recallLimits.candidatesPerStore});
   if(intent==='project-continuation'&&!o.focus?.length&&!o.from&&!o.to&&!o.as_of&&(o.mode??'current')==='current'){
    activity=await getActivityContext(env,{project:project.project,days:90,limit:6});
    steps.push({route:'live-activity',project:project.project,matches:activity.tasks.length});

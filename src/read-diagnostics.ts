@@ -6,9 +6,19 @@ export class ReadFailure extends Error {
  constructor(readonly stage:ReadStage,cause:unknown){super('Read failed.',{cause});}
 }
 
+function isBusy(error:unknown){
+ for(let depth=0;depth<4&&error instanceof Error;depth++,error=error.cause){
+  if(/\b(?:SQLITE_BUSY|SQLITE_LOCKED)\b|database is locked|overloaded|too many requests/i.test(error.message))return true;
+ }
+ return false;
+}
+
 export async function readStage<T>(stage:ReadStage,action:()=>Promise<T>):Promise<T>{
- try{return await action();}
- catch(error){throw error instanceof ReadFailure?error:new ReadFailure(stage,error);}
+ for(let attempt=0;;attempt++)try{return await action();}
+ catch(error){
+  if(!isBusy(error)||attempt===2)throw error instanceof ReadFailure?error:new ReadFailure(stage,error);
+  await new Promise(resolve=>setTimeout(resolve,5*(attempt+1)));
+ }
 }
 
 type ReadErrorCategory='database'|'serialization'|'timeout'|'webdav'|'invalid_data'|'configuration'|'scope'|'unknown';

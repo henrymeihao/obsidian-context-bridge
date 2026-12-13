@@ -58,3 +58,5 @@ Named-project routing (2026-12-13): an owner question "我的 OCB 召回为什�
 | OCB probe 3 (written from the complaint) | 66.7%, top1 0 | 100%, top1 1 |
 
 No case lost coverage or provenance. The probe questions were written after reading the failure, so they show the fault is fixed, not a general gain. Rejected on the same evidence: excluding question grams from note title scoring (head grams and rare title grams). It ranked better overall but dropped two tuned cases out of the first five, because a note losing those points lets an equally scored Activity take a note slot.
+
+Project candidate budget (2026-12-14): a synthetic OCB project with 24 Activity records containing the same question wording pushed a late exact answer out of the default `limit × 4` candidate cap before reranking. The project route now raises only its scoped per-store candidate limit to 64; ordinary unscoped queries keep the original budget. The regression passes with no broader scope, topic or focus expansion. This proves a bounded truncation fault inside a named project, not a reason to increase the global budget or introduce whole-vault RAG.
