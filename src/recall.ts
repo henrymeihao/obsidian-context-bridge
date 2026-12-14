@@ -17,7 +17,7 @@ export const recallLimits={candidatesPerStore:64,noteCandidates:64,sqlTokens:128
 export type RecallDiagnostic={stage:string;wallMs:number;count:number};
 type NoteCandidate={path:string;preview:string;matched:string;modified:string|null;indexed_at:string};
 // taskHistory keeps a task's earlier events visible in current mode; corrected (superseded) records stay excluded.
-export type RecallExecution={observe?:(event:RecallDiagnostic)=>void;retainCandidates?:true;taskHistory?:true;candidateLimit?:number;noteReads?:Map<string,Promise<D1Result<NoteCandidate>>>};
+export type RecallExecution={observe?:(event:RecallDiagnostic)=>void;onCandidates?:(paths:string[])=>void;retainCandidates?:true;taskHistory?:true;candidateLimit?:number;noteReads?:Map<string,Promise<D1Result<NoteCandidate>>>};
 export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:RecallExecution={}) {
   let stage:ReadStage='recall_prepare';
   try{
@@ -90,6 +90,7 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
    cache.set(key,tracked);return tracked;
   };
   const notes = root!==env.WEBDAV_ROOT || o.types?.length ? {results:[]} : await readNotes();
+  execution.onCandidates?.([...memory.results.slice(0,candidateLimit).map(r=>publicMemory(r).path),...activity.results.slice(0,candidateLimit).map(r=>activityPath(r.event_id)),...notes.results.slice(0,candidateLimit).map(r=>r.path)]);
   mark(noteReused?'notes_reused':'notes_sql',notes.results.length);
   // A record quoting the whole question sentence holds a saved prompt. The quoted copy is not
   // evidence; the record is ranked on the rest of its text. A record that answers the quoted
@@ -194,9 +195,10 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
   mark('view_conflicts_sql',viewConflicts.results.length);
   stage='response_assembly';
   const stale=!freshness.lastFullScanAt||Date.now()-Date.parse(freshness.lastFullScanAt)>15*60000||!freshness.sync?.complete;
+  const truncation=[...(sourceChanged?['excerpt_unavailable']:[]),...(allTokens.length>tokens.length?['query_terms']:[]),...([['memory',memory.results.length],['activity',activity.results.length],['notes',notes.results.length]] as const).filter(([,count])=>count===cap).map(([store])=>store)];
   const matches=execution.retainCandidates?selected:selected.slice(0,o.limit);
   return {query:o.query,...(o.focus?{focus:o.focus}:{}),mode:o.mode,detail:o.detail,as_of:at,matches,insufficient_evidence:matches.length===0,
-    conflicts:unique.some(h=>h.conflict),view_conflicts:viewConflicts.results,candidate_truncated:sourceChanged||allTokens.length>tokens.length||[memory,activity,notes].some(s=>s.results.length===cap),
+    conflicts:unique.some(h=>h.conflict),view_conflicts:viewConflicts.results,truncation,candidate_truncated:truncation.length>0,
     freshness:{notes: freshness,notes_stale:stale,notes_root_matches:root===env.WEBDAV_ROOT,memory_activity:'Live D1 submitted records; independent of note index. Pending vault files are not live citations.'},
     coverage:'Only submitted memories/activities and indexed permitted Markdown. Unseen chats are not collected. No match is insufficient evidence, not proof of no history. Types filters select personal-memory types; topics filter stable Memory topics, Activity projects and note text/path. Notes are unclassified evidence, never automatically current facts.',
     instruction:'Attribute proposals/inferences. Conflicting heads require clarification, not silent selection. Verify indexed or edited sources with read_context; pending vault files may not exist. Timeline preserves superseded evidence. Lexical matching has limited paraphrase coverage.'};

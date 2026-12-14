@@ -4,6 +4,23 @@ import {fixture} from './activity-fixture.js';
 import {retrieveContext} from '../src/retrieval.js';
 import {appendActivity,renderEvent} from '../src/activity.js';
 
+test('historical evidence carries its dated correction only when the query time permits it',async()=>{
+ const f=setup();try{
+  await event(f,'amber-lab','Amber Lab','amber_old','Quartz deployment pending.');
+  await appendActivity(f.env,{project:'amber-lab',project_name:'Amber Lab',task_id:'plan',task_name:'Plan',
+   agent:'fixture',session_ref:'fixture',sources:['fixture'],evidence:'observed_action',event_id:'amber_new',
+   occurred_at:'2026-02-01T00:00:00Z',kind:'correction',status:'completed',supersedes:'amber_old',summary:'Released.'},f.fetcher);
+  const request={query:'quartz',mode:'timeline' as const};
+  const history=await retrieveContext(f.env,request,noNetwork);
+  assert.ok('corrections' in history);
+  assert.equal(history.corrections?.[0]?.original,'amber_old');
+  assert.equal(history.corrections?.[0]?.event_id,'amber_new');
+  const before=await retrieveContext(f.env,{...request,as_of:'2026-01-15T00:00:00Z'},noNetwork);
+  assert.ok('corrections' in before);
+  assert.deepEqual(before.corrections,[]);
+ }finally{f.sql.close();}
+});
+
 function setup(){const f=fixture();f.sql.prepare("INSERT INTO index_meta VALUES('root','fixture')").run();return f;}
 function note(f:ReturnType<typeof setup>,path:string,text:string){f.sql.prepare('INSERT INTO notes VALUES(?,?,?,?,?,?,?,?)').run(path,text,text.toLowerCase(),text.length,null,null,'2026-01-01','fixture');}
 const noNetwork=(async()=>{throw Error('Unexpected network');}) as typeof fetch;
