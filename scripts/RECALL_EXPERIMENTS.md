@@ -84,3 +84,5 @@
     83→<metadata>The file has 61 lines in total.</metadata>
 </file>
 <metadata>The file has 83 lines in total.</metadata>
+
+Project candidate budget (2026-12-14): a synthetic OCB project with 24 Activity records containing the same question wording pushed a late exact answer out of the default `limit × 4` candidate cap before reranking. The project route now raises only its scoped per-store candidate limit to 64; ordinary unscoped queries keep the original budget. The regression passes with no broader scope, topic or focus expansion. This proves a bounded truncation fault inside a named project, not a reason to increase the global budget or introduce whole-vault RAG.

@@ -17,7 +17,7 @@ export const recallLimits={candidatesPerStore:64,noteCandidates:64,sqlTokens:128
 export type RecallDiagnostic={stage:string;wallMs:number;count:number};
 type NoteCandidate={path:string;preview:string;matched:string;modified:string|null;indexed_at:string};
 // taskHistory keeps a task's earlier events visible in current mode; corrected (superseded) records stay excluded.
-export type RecallExecution={observe?:(event:RecallDiagnostic)=>void;retainCandidates?:true;taskHistory?:true;noteReads?:Map<string,Promise<D1Result<NoteCandidate>>>};
+export type RecallExecution={observe?:(event:RecallDiagnostic)=>void;retainCandidates?:true;taskHistory?:true;candidateLimit?:number;noteReads?:Map<string,Promise<D1Result<NoteCandidate>>>};
 export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:RecallExecution={}) {
   let stage:ReadStage='recall_prepare';
   try{
@@ -28,7 +28,7 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
   const allTokens=candidateTerms(terms).sort((a,b)=>b.weight-a.weight);
   const tokens=allTokens.slice(0,recallLimits.sqlTokens),scoreText=compileRelevance(terms);
   const cueTerms=contentGrams(terms);
-  const candidateLimit=Math.min(recallLimits.candidatesPerStore,Math.max(16,o.limit*4),Math.max(16,Math.floor(recallLimits.candidateTokenBudget/Math.max(1,tokens.length)))),cap=candidateLimit+1;
+  const candidateLimit=Math.min(recallLimits.candidatesPerStore,execution.candidateLimit??Math.max(16,o.limit*4),Math.max(16,Math.floor(recallLimits.candidateTokenBudget/Math.max(1,tokens.length)))),cap=candidateLimit+1;
   const previewChars=/\bphase \d+\b/.test(terms.exact[0]||'')?recallLimits.notePreviewChars:0;
   mark('expand_compile',tokens.length);
   const match=(column:string,lowered=false)=>{const text=lowered?column:`lower(${column})`;return `(CASE WHEN json_extract(value,'$.boundary') THEN (' '||${text}||' ') GLOB ('*[^a-z0-9]'||json_extract(value,'$.term')||'[^a-z0-9]*') ELSE instr(${text},json_extract(value,'$.term'))>0 END)`;};
@@ -54,9 +54,9 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
     ${focus(memoryBody,'m.topic')} AND lexical>0 ORDER BY lexical DESC,m.memory_id LIMIT ${cap}`).bind(JSON.stringify(tokens),env.WEBDAV_ROOT,from,to,JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),JSON.stringify(o.types||[]),JSON.stringify(o.types||[]),...(current?[at,at,at]:[]),...focusParams).all<MemoryRow>();
   mark('memory_sql',memory.results.length);
   stage='activity_sql';
-  const activity= o.types?.length ? {results:[]} : await db.prepare(`SELECT a.*,${lexical("json_extract(a.payload,'$.summary')||' '||json_extract(a.payload,'$.details')","a.project||' '||json_extract(a.payload,'$.task_name')||' '||json_extract(a.payload,'$.project_name')","json_extract(a.payload,'$.summary')")} AS lexical FROM shared_activity a WHERE a.vault=? AND ${time('a.occurred_at')}
+  const activity= o.types?.length ? {results:[]} : await db.prepare(`SELECT a.*,${lexical("json_extract(a.payload,'$.summary')||' '||json_extract(a.payload,'$.details')","a.project||' '||json_extract(a.payload,'$.task_name')||' '||json_extract(a.payload,'$.project_name')||' '||COALESCE(json_extract(a.payload,'$.aliases'),'')","json_extract(a.payload,'$.summary')")} AS lexical FROM shared_activity a WHERE a.vault=? AND ${time('a.occurred_at')}
     AND (?='[]' OR a.project IN (SELECT value FROM json_each(?))) ${current?`AND a.occurred_at<=? AND NOT EXISTS (SELECT 1 FROM shared_activity c WHERE c.vault=a.vault AND json_extract(c.payload,'$.supersedes')=a.event_id AND c.occurred_at<=?)${execution.taskHistory?'':` AND NOT EXISTS (SELECT 1 FROM shared_activity n WHERE n.vault=a.vault AND n.project=a.project AND n.task_id=a.task_id AND n.occurred_at<=? AND json_extract(n.payload,'$.evidence') IN ('user_statement','observed_action') AND (n.occurred_at>a.occurred_at OR (n.occurred_at=a.occurred_at AND n.event_id>a.event_id)))`}`:''}
-    ${focus("json_extract(a.payload,'$.summary')||' '||json_extract(a.payload,'$.details')","a.project||' '||json_extract(a.payload,'$.task_name')||' '||json_extract(a.payload,'$.project_name')")} AND lexical>0 ORDER BY lexical DESC,a.event_id LIMIT ${cap}`).bind(JSON.stringify(tokens),env.WEBDAV_ROOT,from,to,JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),...(current?execution.taskHistory?[at,at]:[at,at,at]:[]),...focusParams).all<{payload:string;event_id:string;occurred_at:string;recorded_at:string;vault_synced:number;project:string;task_id:string}>();
+    ${focus("json_extract(a.payload,'$.summary')||' '||json_extract(a.payload,'$.details')","a.project||' '||json_extract(a.payload,'$.task_name')||' '||json_extract(a.payload,'$.project_name')||' '||COALESCE(json_extract(a.payload,'$.aliases'),'')")} AND lexical>0 ORDER BY lexical DESC,a.event_id LIMIT ${cap}`).bind(JSON.stringify(tokens),env.WEBDAV_ROOT,from,to,JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),...(current?execution.taskHistory?[at,at]:[at,at,at]:[]),...focusParams).all<{payload:string;event_id:string;occurred_at:string;recorded_at:string;vault_synced:number;project:string;task_id:string}>();
   mark('activity_sql',activity.results.length);
   stage='freshness_sql';
   const freshness=await indexStatus(env),root=freshness.root;
@@ -117,7 +117,7 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
     hits.push({kind:'memory',id:v.memory_id,topic:v.topic,type:v.type,summary:v.summary,score,source:sourceReference(v.path,line,line),occurred_at:v.occurred_at,recorded_at:v.recorded_at,evidence:v.evidence,stance:v.stance,vault_synced:v.vault_synced,indexed_at:null,conflict:(conflicting?.n||0)>1,revision:v.revision,source_refs:v.source_refs,
       ...(o.detail==='context'?{context:v.context,...(v.context?{context_source:sourceReference(v.path,contextLine,contextLine+v.context.replace(/\r\n?/g,'\n').split('\n').length-1)}:{})}:{})});
   }
-  for(const r of activity.results.slice(0,candidateLimit)){const v=JSON.parse(r.payload),title=r.project+' '+v.task_name+' '+v.project_name,head=normalizeRecallText(title),body=v.summary+' '+v.details;
+  for(const r of activity.results.slice(0,candidateLimit)){const v=JSON.parse(r.payload),title=r.project+' '+v.task_name+' '+v.project_name+' '+(Array.isArray(v.aliases)?v.aliases.join(' '):''),head=normalizeRecallText(title),body=v.summary+' '+v.details;
     // The quote rule only demotes: a record matched solely through the quoted question stays, ranked last.
     const base=scoreText.normalized(rankText(body),head)||(quoted&&scoreText.normalized(normalizeRecallText(body),head)?1:0);if(!base)continue;
     const score=base+scoreText.normalized(rankText(v.summary),head);
