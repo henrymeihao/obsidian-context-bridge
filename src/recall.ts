@@ -6,6 +6,7 @@ import {ReadFailure,type ReadStage} from './read-diagnostics.js';
 
 export const recallSchema=z.object({query:z.string().trim().min(1).max(500),focus:z.array(z.string().trim().min(2).max(80)).min(1).max(8).optional().describe('Optional literal topic/entity alternatives. At least one must occur in source text or title before candidate limiting. Preserve user entities; not a semantic rewrite. Omit for broad discovery; no matches means unknown coverage.'),topics:z.array(z.string().regex(/^[a-z0-9][a-z0-9_-]{1,79}$/)).max(12).optional(),types:z.array(memoryTypes).max(6).optional(),
   from:z.string().datetime({offset:true}).optional(),to:z.string().datetime({offset:true}).optional(),
+  wordings:z.array(z.string().trim().min(2).max(40)).max(8).optional().describe('Optional words a stored record may use instead of the question\'s own: synonyms, Chinese/English equivalents, abbreviations, project or tool names. Give short single words or names, not phrases (职业发展 -> 求职, 跳槽, 转型, career). Each is matched verbatim; they add candidates and score but never filter. Not facts or guessed answers. Keep query as the original question.'),
   mode:z.enum(['current','timeline']).default('current'),detail:z.enum(['summary','context']).default('summary').describe('summary: compact conclusions; context: also return saved personal-memory situations, reasoning and unresolved questions. Original evidence still requires reading source_refs when accessible.'),as_of:z.string().datetime({offset:true}).optional(),limit:z.number().int().min(1).max(50).default(10)}).strict()
   .refine(v=>!v.from||!v.to||Date.parse(v.from)<=Date.parse(v.to),'Invalid time range');
 export type RecallOptions=z.input<typeof recallSchema>;
@@ -23,7 +24,7 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
   const observe=execution.observe;
   let checkpoint=observe?performance.now():0;
   const mark=(stage:string,count:number)=>{if(observe){const now=performance.now();observe({stage,wallMs:now-checkpoint,count});checkpoint=now;}};
-  const o=recallSchema.parse(raw),db=memoryDB(env),terms=queryTerms(o.query),at=new Date(o.as_of||Date.now()).toISOString();
+  const o=recallSchema.parse(raw),db=memoryDB(env),terms=queryTerms(o.query,{wordings:o.wordings}),at=new Date(o.as_of||Date.now()).toISOString();
   const allTokens=candidateTerms(terms).sort((a,b)=>b.weight-a.weight);
   const tokens=allTokens.slice(0,recallLimits.sqlTokens),scoreText=compileRelevance(terms);
   const cueTerms=contentGrams(terms);
