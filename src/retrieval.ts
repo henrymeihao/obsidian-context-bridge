@@ -6,8 +6,10 @@ import {readNote,safeParts} from './read.js';
 import {indexStatus,type SearchEnv} from './search.js';
 import {queryTerms,candidateTerms,normalizeRecallText,compileRelevance,contentGrams} from './recall-query.js';
 import {readStage} from './read-diagnostics.js';
+import {automatic,semanticSupplement,type SemanticEnv} from './semantic-lite.js';
 
-export const retrievalSchema=z.object({...recallSchema.shape,mode:z.enum(['current','timeline']).optional(),detail:z.enum(['summary','context']).optional(),strategy:z.enum(['auto','lexical']).default('auto')}).strict()
+export const retrievalSchema=z.object({...recallSchema.shape,mode:z.enum(['current','timeline']).optional(),detail:z.enum(['summary','context']).optional(),strategy:z.enum(['auto','lexical']).default('auto'),
+ semantic_budget_bytes:z.number().int().min(0).max(2048).optional().describe('Separate byte cap for one supplementary record outside matches. Set 0 to opt out. With owner-enabled automatic ranking, eligible questions and filtered Memory or project Activity summaries may be sent to Cloudflare Workers AI. Never include sensitive or third-party information.')}).strict()
  .refine(v=>!v.from||!v.to||Date.parse(v.from)<=Date.parse(v.to),'Invalid time range');
 export type RetrievalOptions=z.input<typeof retrievalSchema>;
 type Result=Awaited<ReturnType<typeof recallMemory>>;
@@ -53,8 +55,9 @@ function focusFor(project:{project:string;name:string;aliases:string[]}){
 
 // Deterministic server-side orchestration, not an LLM planner or a semantic index.
 // Every request has at most 3 recall passes, 2 live reads and 1 Activity lookup.
-export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher:typeof fetch=fetch,onCandidates?:RecallExecution['onCandidates']){
- const o=retrievalSchema.parse(raw),{strategy,...options}=o;
+export async function retrieveContext(env:SearchEnv & SemanticEnv,raw:RetrievalOptions,fetcher:typeof fetch=fetch,onCandidates?:RecallExecution['onCandidates']){
+ const o=retrievalSchema.parse(raw),{strategy,semantic_budget_bytes,...options}=o;
+ const budget=semantic_budget_bytes??(automatic(env)?1024:0);
  if(strategy==='lexical')return {...await recallMemory(env,options),routing:{strategy:'lexical',intent:'explicit',steps:[],gaps:[]}};
  const db=env.SEARCH_DB;if(!db)throw Error('Note full-text index is not configured.');
  const q=o.query,steps:Step[]=[],gaps:string[]=[];
@@ -262,6 +265,9 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  if(anyTruncated)gaps.push('At least one discovery/candidate set was capped; missing evidence is not proof of absence.');
  if(!matches.length)gaps.push('No attributable evidence found on the attempted routes.');
  if(!eligible.length&&intent==='project-continuation')gaps.push('No unambiguous project ID matched the question; no project state was inferred.');
- return {...baseline,corrections:corrections.slice(0,50).map(c=>({...c,path:activityPath(c.event_id)})),query:q,matches,insufficient_evidence:matches.length===0,candidate_truncated:anyTruncated,conflicts:baseline.conflicts||matches.some(h=>h.conflict),
+ const scopedProjects=subject.length?subject.map(p=>p.project):o.topics??[];
+ const semantic:Partial<Awaited<ReturnType<typeof semanticSupplement>>> = budget&&!o.as_of&&env.SEMANTIC_LITE==='enabled'&&(!resolvedNamed.length||subject.length)
+  ?await semanticSupplement({env,baseline,matches,projects:scopedProjects,budget}):{};
+ return {...baseline,...semantic,corrections:corrections.slice(0,50).map(c=>({...c,path:activityPath(c.event_id)})),query:q,matches,insufficient_evidence:matches.length===0,candidate_truncated:anyTruncated,conflicts:baseline.conflicts||matches.some(h=>h.conflict),
   ...(compactActivity?{project_context:compactActivity}:{}),source_verifications:verifications,routing:{strategy:'auto',intent,projects:eligible.map(p=>p.project),steps,gaps:[...new Set(gaps)],limits:{recall_passes:3,live_reads:2,activity_lookups:1},planner:'Bounded rule-based routing over the question and source catalog; round-robin fusion across evidence routes, not a semantic model. Explicit filters remain in force.'}};
 }

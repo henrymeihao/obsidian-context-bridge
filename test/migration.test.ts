@@ -48,3 +48,17 @@ test('recall miss migration is additive, repeatable and matches fresh schema',()
   assert.deepEqual(db.prepare('PRAGMA index_list(missed_recalls)').all(),fresh.prepare('PRAGMA index_list(missed_recalls)').all());
  }finally{db.close();fresh.close();}
 });
+
+test('semantic budget migration is repeatable and cannot reset reservations',t=>{
+ const db=new DatabaseSync(':memory:'),fresh=new DatabaseSync(':memory:');
+ t.after(()=>{db.close();fresh.close()});
+ const migration=readFileSync(new URL('../migrations/0004_semantic_daily_usage.sql',import.meta.url),'utf8');
+ fresh.exec(readFileSync(new URL('../schema.sql',import.meta.url),'utf8'));
+ db.exec(migration);
+ db.prepare("INSERT INTO semantic_daily_usage VALUES(date('now'),500)").run();
+ db.exec(migration);
+ assert.equal(db.prepare('SELECT reserved FROM semantic_daily_usage').get()?.reserved,500);
+ assert.throws(()=>db.prepare('UPDATE semantic_daily_usage SET reserved=501').run(),/CHECK/);
+ const schema="SELECT sql FROM sqlite_master WHERE name='semantic_daily_usage'";
+ assert.deepEqual(db.prepare(schema).get(),fresh.prepare(schema).get());
+});

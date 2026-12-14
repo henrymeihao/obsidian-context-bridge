@@ -10,6 +10,8 @@
     "enabled": false
   },
   "vars": {
+    "SEMANTIC_LITE": "disabled",
+    "SEMANTIC_POLICY": "off",
     "PUBLIC_ORIGIN": "https://obsidian-context-bridge.YOUR_SUBDOMAIN.workers.dev",
     "WEBDAV_ROOT": "obsidian",
     "ACCESS_MODE": "vault",

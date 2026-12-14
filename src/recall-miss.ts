@@ -51,7 +51,7 @@ export async function reportRecallMiss(env:SearchEnv,raw:unknown,scopes:string[]
   }
   // What the server returns for this wording now, kept so a later change cannot rewrite the observation.
   let returned:string[]|null=null;
-  try{returned=(await retrieveContext(env,{query:v.query,limit:5},fetcher)).matches.slice(0,5).map(hit=>hit.source.path);}catch{/* The report is still worth keeping. */}
+  try{returned=(await retrieveContext(env,{query:v.query,limit:5,semantic_budget_bytes:0},fetcher)).matches.slice(0,5).map(hit=>hit.source.path);}catch{/* The report is still worth keeping. */}
   try{
     await db.prepare('INSERT INTO missed_recalls(vault,miss_id,payload,fingerprint,returned,reported_at) VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING')
       .bind(vault,v.miss_id,payload,fingerprint,returned?JSON.stringify(returned):null,new Date().toISOString()).run();
