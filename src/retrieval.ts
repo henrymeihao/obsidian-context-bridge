@@ -1,4 +1,5 @@
 import {z} from 'zod';
+import {allocate,dimensions,representative} from './compound.js';
 import {recallMemory,recallSchema,recallLimits,type RecallOptions,type RecallExecution} from './recall.js';
 import {getActivityContext,activityPath} from './activity.js';
 import {readNote,safeParts} from './read.js';
@@ -94,8 +95,34 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
   const r=await recallMemory(env,{...effective,...probe,limit:o.limit},execution);
   bundles.push(r.matches);anyTruncated ||= r.candidate_truncated;steps.push({route,query:probe.query,matches:r.matches.length,truncation:r.truncation});return r;
  };
+ const parts=!subject.length&&!retrospective&&!eventEvidence&&!ownerChoice&&!o.focus?.length&&!o.topics?.length&&!o.types?.length&&o.limit>=2?dimensions(q):undefined;
+ const picks:Hit[]=[];
  // An explicit focus/type/topic/time scope is never broadened by a route.
- if(subject.length&&!o.types?.length&&!retrospective&&intent!=='preference-recall'){
+ if(parts){
+  const groups:{hits:Hit[];step:Step}[]=[];
+  const allowEarlier=raw.mode===undefined&&!o.as_of&&!o.from&&!o.to;
+  for(const part of parts){
+   const result=await recallMemory(env,{...effective,query:part},{...candidateExecution,recordsOnly:true,...(allowEarlier?{taskHistory:true}:{})});
+   const step:Step={route:'dimension',query:part,matches:result.matches.length,truncation:result.truncation};
+   groups.push({hits:result.matches,step});
+   anyTruncated ||= result.candidate_truncated;
+   steps.push(step);
+  }
+  // Merge by source, preferring the current dimension's local score on ties.
+  const records=baseline.matches.filter(h=>h.kind!=='note');
+  const shared=[...records,...groups.flatMap(g=>g.hits)];
+  for(const [i,part] of parts.entries()){
+   const pool=[...new Map([...shared,...groups[i].hits].map(h=>[h.source.path,h])).values()];
+   const hit=representative(part,pool);
+   if(hit){
+    const same=picks.find(h=>h.kind==='activity'&&hit.kind==='activity'&&h.topic===hit.topic&&normalizeRecallText(h.summary)===normalizeRecallText(hit.summary));
+    if(!same)picks.push(hit);
+    groups[i].step.path=(same??hit).source.path;
+   }
+   else gaps.push('No representative record selected for: '+part);
+  }
+  if(allowEarlier)gaps.push('Dimension evidence can include earlier events. Check dates before interpreting status.');
+ }else if(subject.length&&!o.types?.length&&!retrospective&&intent!=='preference-recall'){
   const project=subject[0];
   if(initialismMatches.length===1&&subject.length>1&&!o.topics?.length){
     for(const namedProject of subject){
@@ -125,7 +152,7 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  // it matches the question better than every visible event. Status questions keep the latest state;
  // an explicit mode, type filter or time boundary is never broadened; corrected records stay excluded.
  let earlier:Hit[]=[];
- if(raw.mode===undefined&&!explicitHistory&&!retrospective&&!o.as_of&&!o.types?.length&&intent!=='project-continuation'&&!o.from&&!o.to){
+ if(!parts&&raw.mode===undefined&&!explicitHistory&&!retrospective&&!o.as_of&&!o.types?.length&&intent!=='project-continuation'&&!o.from&&!o.to){
   const r=await recallMemory(env,{...effective,limit:o.limit},{...candidateExecution,taskHistory:true});
   const visible=[baseline.matches,...bundles].flat(),known=new Set(visible.map(hit=>hit.kind+':'+hit.id));
   const best=Math.max(0,...visible.filter(hit=>hit.kind==='activity').map(hit=>hit.score));
@@ -215,7 +242,7 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  // Event evidence fills the requested event set before generic notes use remaining slots.
  if(eventEvidence&&preferredKind==='activity')for(const hit of preferredLane.slice(0,o.limit))fused.set(hit.kind+':'+hit.id,hit);
  for(let rank=0;rank<o.limit;rank++)for(const lane of lanes){const hit=lane[rank];if(hit){const key=hit.kind+':'+hit.id;if(!fused.has(key))fused.set(key,live.find(h=>h.id===hit.id)||hit);}}
- const matches=[...fused.values()].slice(0,o.limit);
+ const matches=allocate([...fused.values()],picks,o.limit);
  const historicalIds=effective.mode==='timeline'&&!o.focus?.length?matches.filter(hit=>hit.kind==='activity').map(hit=>hit.id):[];
  const corrections=historicalIds.length?(await db.prepare(`
    SELECT json_extract(payload,'$.supersedes') AS original,event_id,occurred_at,
