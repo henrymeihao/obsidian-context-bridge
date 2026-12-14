@@ -1,6 +1,6 @@
 import {z} from 'zod';
 import {recallMemory,recallSchema,recallLimits,type RecallOptions,type RecallExecution} from './recall.js';
-import {getActivityContext} from './activity.js';
+import {getActivityContext,activityPath} from './activity.js';
 import {readNote,safeParts} from './read.js';
 import {indexStatus,type SearchEnv} from './search.js';
 import {queryTerms,candidateTerms,normalizeRecallText,compileRelevance,contentGrams} from './recall-query.js';
@@ -11,7 +11,7 @@ export const retrievalSchema=z.object({...recallSchema.shape,mode:z.enum(['curre
 export type RetrievalOptions=z.input<typeof retrievalSchema>;
 type Result=Awaited<ReturnType<typeof recallMemory>>;
 type Hit=Result['matches'][number];
-type Step={route:string;query?:string;project?:string;path?:string;matches?:number;error?:string};
+type Step={route:string;query?:string;project?:string;path?:string;matches?:number;truncation?:string[];error?:string};
 const aliases=[
  {when:/简历|履历|\bresume\b|\bcv\b/i,words:['简历','resume','cv']},
  {when:/投资|\binvest(?:ment)?\b/i,words:['投资','invest','investment']},
@@ -52,7 +52,7 @@ function focusFor(project:{project:string;name:string;aliases:string[]}){
 
 // Deterministic server-side orchestration, not an LLM planner or a semantic index.
 // Every request has at most 3 recall passes, 2 live reads and 1 Activity lookup.
-export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher:typeof fetch=fetch){
+export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher:typeof fetch=fetch,onCandidates?:RecallExecution['onCandidates']){
  const o=retrievalSchema.parse(raw),{strategy,...options}=o;
  if(strategy==='lexical')return {...await recallMemory(env,options),routing:{strategy:'lexical',intent:'explicit',steps:[],gaps:[]}};
  const db=env.SEARCH_DB;if(!db)throw Error('Note full-text index is not configured.');
@@ -70,8 +70,8 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  const intent=retrospective?'retrospective':explicitHistory?'decision-history':ownerChoice?'decision-recall':output?'output-material':source?'current-source':preference?'preference-recall':status?'project-continuation':'discovery';
  const effective:RecallOptions={...options,...(explicitHistory&&raw.mode===undefined&&!o.as_of?{mode:'timeline' as const}:{}),...((explicitHistory||retrospective)&&raw.detail===undefined?{detail:'context' as const}:{})};
  // Select evidence lanes from a bounded pool, then apply the caller's final limit.
- const candidateExecution:RecallExecution={retainCandidates:true,noteReads:new Map()};
- const baseline=await recallMemory(env,effective,candidateExecution);steps.push({route:'lexical',query:q,matches:baseline.matches.length});
+ const candidateExecution:RecallExecution={retainCandidates:true,noteReads:new Map(),onCandidates};
+ const baseline=await recallMemory(env,effective,candidateExecution);steps.push({route:'lexical',query:q,matches:baseline.matches.length,truncation:baseline.truncation});
  const bundles:Hit[][]=[],live:Hit[]=[],strongLive=new Set<string>();
  let anyTruncated=baseline.candidate_truncated;
  let activity:Awaited<ReturnType<typeof getActivityContext>>|undefined;
@@ -92,7 +92,7 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  if(sameSubject)gaps.push('Projects sharing one name were treated as one subject; Activity context reads the most recent of them.');
  const follow=async(probe:RecallOptions,route:string,execution:RecallExecution=candidateExecution)=>{
   const r=await recallMemory(env,{...effective,...probe,limit:o.limit},execution);
-  bundles.push(r.matches);anyTruncated ||= r.candidate_truncated;steps.push({route,query:probe.query,matches:r.matches.length});return r;
+  bundles.push(r.matches);anyTruncated ||= r.candidate_truncated;steps.push({route,query:probe.query,matches:r.matches.length,truncation:r.truncation});return r;
  };
  // An explicit focus/type/topic/time scope is never broadened by a route.
  if(subject.length&&!o.types?.length&&!retrospective&&intent!=='preference-recall'){
@@ -130,7 +130,7 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
   const visible=[baseline.matches,...bundles].flat(),known=new Set(visible.map(hit=>hit.kind+':'+hit.id));
   const best=Math.max(0,...visible.filter(hit=>hit.kind==='activity').map(hit=>hit.score));
   earlier=r.matches.filter(hit=>hit.kind==='activity'&&!known.has(hit.kind+':'+hit.id)&&hit.score>best).slice(0,1);
-  anyTruncated ||= r.candidate_truncated;steps.push({route:'earlier-task-events',query:q,matches:earlier.length});
+  anyTruncated ||= r.candidate_truncated;steps.push({route:'earlier-task-events',query:q,matches:earlier.length,truncation:r.truncation});
   if(earlier.length)gaps.push('Earlier events of a task were included as evidence; they may not describe the latest state of that task.');
  }
  const historicalBoundary=!!o.as_of||!!o.to&&Date.parse(o.to)<Date.now();
@@ -162,7 +162,7 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
     const planning=current&&/成果|量化|贡献|结果|achievements|metrics/i.test(q)&&/规划|计划|待办|需要积累|建议|分析|草案|plan|draft/i.test(r.path);
     return {...r,rank:score('',r.path)+r.lexical+(exactAlias?200:0)-(backup.test(r.path)?1000:0)-(current&&historical.test(r.path)?300:0)-(planning?180:0)};
    }).sort((a,b)=>b.rank-a.rank||a.path.localeCompare(b.path));
-   steps.push({route:'filename-discovery',query:q,matches:candidates.length});
+   steps.push({route:'filename-discovery',query:q,matches:candidates.length,truncation:rows.results.length>32?['filename']:[]});
    // For unconstrained project continuation only live-read notes naming the resolved entity.
    const asciiEntities=[...titleQuery.matchAll(/\b[A-Za-z][A-Za-z0-9]*(?:[-_ ][A-Za-z0-9]+){0,3}/g)].map(m=>m[0].trim()).filter(s=>s.length>=3&&! /^(?:next step|current status|resume work|status|why|writing)$/i.test(s));
    const selected=candidates.filter(r=>!backup.test(r.path)
@@ -216,6 +216,15 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  if(eventEvidence&&preferredKind==='activity')for(const hit of preferredLane.slice(0,o.limit))fused.set(hit.kind+':'+hit.id,hit);
  for(let rank=0;rank<o.limit;rank++)for(const lane of lanes){const hit=lane[rank];if(hit){const key=hit.kind+':'+hit.id;if(!fused.has(key))fused.set(key,live.find(h=>h.id===hit.id)||hit);}}
  const matches=[...fused.values()].slice(0,o.limit);
+ const historicalIds=effective.mode==='timeline'&&!o.focus?.length?matches.filter(hit=>hit.kind==='activity').map(hit=>hit.id):[];
+ const corrections=historicalIds.length?(await db.prepare(`
+   SELECT json_extract(payload,'$.supersedes') AS original,event_id,occurred_at,
+          json_extract(payload,'$.summary') AS summary,vault_synced
+   FROM shared_activity WHERE vault=? AND json_extract(payload,'$.supersedes') IN (SELECT value FROM json_each(?))
+   AND occurred_at BETWEEN ? AND ? ORDER BY occurred_at DESC,event_id DESC LIMIT 51
+ `).bind(env.WEBDAV_ROOT,JSON.stringify(historicalIds),o.from?new Date(o.from).toISOString():'',catalogUntil)
+ .all<{original:string;event_id:string;occurred_at:string;summary:string;vault_synced:number}>()).results:[];
+ if(corrections.length>50)gaps.push('Correction links capped at 50.');
  const compactActivity=activity?{
   project:subject[0].project,fetched_at:activity.fetched_at,window_start:activity.window_start,
   tasks:activity.tasks.slice(0,12).map(t=>({event_id:t.event_id,task_id:t.task_id,status:t.status,evidence:t.evidence,summary:t.summary,details:t.details?.slice(0,1600),next_step:t.next_step,path:t.path,occurred_at:t.occurred_at,vault_synced:t.vault_synced})),
@@ -226,6 +235,6 @@ export async function retrieveContext(env:SearchEnv,raw:RetrievalOptions,fetcher
  if(anyTruncated)gaps.push('At least one discovery/candidate set was capped; missing evidence is not proof of absence.');
  if(!matches.length)gaps.push('No attributable evidence found on the attempted routes.');
  if(!eligible.length&&intent==='project-continuation')gaps.push('No unambiguous project ID matched the question; no project state was inferred.');
- return {...baseline,query:q,matches,insufficient_evidence:matches.length===0,candidate_truncated:anyTruncated,conflicts:baseline.conflicts||matches.some(h=>h.conflict),
+ return {...baseline,corrections:corrections.slice(0,50).map(c=>({...c,path:activityPath(c.event_id)})),query:q,matches,insufficient_evidence:matches.length===0,candidate_truncated:anyTruncated,conflicts:baseline.conflicts||matches.some(h=>h.conflict),
   ...(compactActivity?{project_context:compactActivity}:{}),source_verifications:verifications,routing:{strategy:'auto',intent,projects:eligible.map(p=>p.project),steps,gaps:[...new Set(gaps)],limits:{recall_passes:3,live_reads:2,activity_lookups:1},planner:'Bounded rule-based routing over the question and source catalog; round-robin fusion across evidence routes, not a semantic model. Explicit filters remain in force.'}};
 }

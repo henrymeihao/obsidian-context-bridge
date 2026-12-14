@@ -86,7 +86,12 @@ try{
   mock.timers.enable({apis:['Date'],now:Date.parse(clock)});
   try{
    if(Date.now()!==Date.parse(clock)||new Date().toISOString()!==new Date(clock).toISOString())throw Error('Evaluation clock was not frozen');
-   rows=await evaluateQuestions(questions,request=>{activeQuestion=request.query;return retrieveContext(env,request,reader);},(hit,result)=>{
+   const pools:Set<string>[]=[];
+   rows=await evaluateQuestions(questions,request=>{
+    activeQuestion=request.query;
+    const pool=new Set<string>();pools.push(pool);
+    return retrieveContext(env,request,reader,paths=>paths.forEach(path=>pool.add(path)));
+   },(hit,result)=>{
     if(hit.vault_synced===false)return 'unverified';
     const live=!!result.source_verifications?.some(v=>v.path===hit.source.path),text=getText(hit.source.path,live);
     if(text===undefined)return 'unverified';
@@ -99,6 +104,13 @@ try{
     }
     return 'verified';
    });
+   for(const [i,row] of rows.entries()){
+    const q=questions[i],pool=pools[i];
+    Object.assign(row,{expectedSources:q.expected.flat().map(path=>({
+     path,sqlCandidate:row.outcome==='error'?null:pool?.has(path)??false,
+     finalRank:row.hits.findIndex(hit=>hit.source.path===path)+1||null
+    }))});
+   }
   }finally{mock.timers.reset();globalThis.fetch=originalFetch;}
   if(hash(await readFile(path))!==sourceIdentity)throw Error('Input snapshot changed during evaluation');
  }
