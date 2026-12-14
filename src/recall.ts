@@ -17,7 +17,7 @@ export const recallLimits={candidatesPerStore:64,noteCandidates:64,sqlTokens:128
 export type RecallDiagnostic={stage:string;wallMs:number;count:number};
 type NoteCandidate={path:string;preview:string;matched:string;modified:string|null;indexed_at:string};
 // taskHistory keeps a task's earlier events visible in current mode; corrected (superseded) records stay excluded.
-export type RecallExecution={observe?:(event:RecallDiagnostic)=>void;onCandidates?:(paths:string[])=>void;retainCandidates?:true;taskHistory?:true;candidateLimit?:number;noteReads?:Map<string,Promise<D1Result<NoteCandidate>>>};
+export type RecallExecution={observe?:(event:RecallDiagnostic)=>void;onCandidates?:(paths:string[])=>void;recordsOnly?:true;retainCandidates?:true;taskHistory?:true;candidateLimit?:number;noteReads?:Map<string,Promise<D1Result<NoteCandidate>>>};
 export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:RecallExecution={}) {
   let stage:ReadStage='recall_prepare';
   try{
@@ -89,7 +89,7 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
    const tracked=pending.catch(error=>{cache.delete(key);throw error;});
    cache.set(key,tracked);return tracked;
   };
-  const notes = root!==env.WEBDAV_ROOT || o.types?.length ? {results:[]} : await readNotes();
+  const notes = execution.recordsOnly||root!==env.WEBDAV_ROOT || o.types?.length ? {results:[]} : await readNotes();
   execution.onCandidates?.([...memory.results.slice(0,candidateLimit).map(r=>publicMemory(r).path),...activity.results.slice(0,candidateLimit).map(r=>activityPath(r.event_id)),...notes.results.slice(0,candidateLimit).map(r=>r.path)]);
   mark(noteReused?'notes_reused':'notes_sql',notes.results.length);
   // A record quoting the whole question sentence holds a saved prompt. The quoted copy is not
