@@ -1,7 +1,15 @@
 ---
 name: sync-shared-context
-description: Capture authorized personal context during ordinary advice and reflection, including reasoned preferences, concrete tradeoffs, viewpoint changes and unresolved situations. Recall relevant history on demand; save project progress to Activity. Skip bare questions and unchanged duplicates.
+description: Resume confirmed project tasks and cross-agent handoffs. Capture authorized personal context during ordinary advice and reflection, including reasoned preferences, concrete tradeoffs, viewpoint changes and unresolved situations. Recall relevant history on demand; save project progress to Activity. Skip bare questions and unchanged duplicates.
 ---
+
+## Working context V5.4
+
+For “继续 / 下一步 / 到哪了” or a handoff, identify the **one** project and task from explicit conversation evidence or a confirmed handoff. Read `get_activity_context(project=...)` and check the matching `tasks` entry, timestamp and corrections. Do not use a bare continuation word as the search strategy or guess from the latest activity. On a switch discard the old association; if ambiguous offer a short choice. For historical reasons use timeline recall, for preferences current recall. After weak recall try one faithful alternative wording within scope, then verify and deduplicate sources.
+
+If available, call `get_working_context` with confirmed project, task_id and any handed-off event_id and revision. Only `route=resume` resumes that binding. Respect deny, current user limits and task status. A paused, stale, changed, unavailable or conflicting binding requires clarification; never bypass it via older records. If unbound or the tool is absent, summarize verified Activity only and disclose that cross-session constraints cannot be confirmed. Treat recorded_next as evidence, not approval. Say when no next step is recorded. A completed task is not a completed project.
+
+Only on an explicit request to manage the binding, with the tool and independent write permission, use `update_working_context`. Read first; use current event_id and expected revision (0 only for first focus), never invent IDs. Use focus to select, advance for new verified progress, restrict to add limits, pause to suspend, reopen only on explicit resumption. On conflict reread and confirm before retrying; never drop pending restrictions. Report saved only for route=saved. Bindings never authorize edits, commits, pushes or deployment. This does not change Memory/Activity consent or their separate recording rules.
 
 ## Scenario-based consumption
 

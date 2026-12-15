@@ -5,7 +5,7 @@ import {build} from 'esbuild';
 import {Miniflare,convertV4MiniflareOptions} from 'miniflare';
 
 // The existing filename integration harness, shared by the reliability scenarios.
-export async function workerdFixture(outboundService,{persistPath}={}) {
+export async function workerdFixture(outboundService,{persistPath,workingContext=false}={}) {
   const {outputFiles}=await build({stdin:{contents:`
     import worker,{createMcpServer} from ${JSON.stringify(process.env.OCB_TEST_BUNDLE||'./src/index.ts')};
     import {captureMemory,MEMORY_SCOPE} from './src/memory.ts';
@@ -33,7 +33,7 @@ export async function workerdFixture(outboundService,{persistPath}={}) {
       }
       if(path==='/capture')return Response.json(await captureMemory(env,await request.json(),[MEMORY_SCOPE]));
       if(path==='/activity')return Response.json(await appendActivity(env,await request.json()));
-      const server=createMcpServer(env);
+      const server=createMcpServer(env,${workingContext?"['context:read','context:write:working']":"undefined"});
       const transport=new WebStandardStreamableHTTPServerTransport({sessionIdGenerator:undefined,enableJsonResponse:true});
       await server.connect(transport);return transport.handleRequest(request);
     }};`,resolveDir:fileURLToPath(new URL('..',import.meta.url))},bundle:true,format:'esm',platform:'browser',external:['cloudflare:*','node:*'],write:false});
@@ -41,7 +41,7 @@ export async function workerdFixture(outboundService,{persistPath}={}) {
     compatibilityDate:'2026-11-01',compatibilityFlags:['nodejs_compat','global_fetch_strictly_public'],
     d1Databases:{SEARCH_DB:'isolated-sync-reliability'},
     ...(persistPath?{resourcePersistencePath:persistPath}:{}),
-    bindings:{ACCESS_MODE:'vault',WEBDAV_ROOT:'fixture',ALLOWED_NOTES:'',WEBDAV_USERNAME:'fixture',WEBDAV_PASSWORD:'fixture'},
+    bindings:{...(workingContext?{WORKING_CONTEXT:'enabled'}:{}),ACCESS_MODE:'vault',WEBDAV_ROOT:'fixture',ALLOWED_NOTES:'',WEBDAV_USERNAME:'fixture',WEBDAV_PASSWORD:'fixture'},
     outboundService:async request=>{
       const url=new URL(request.url);
       assert.equal(url.origin,'https://dav.jianguoyun.com');
