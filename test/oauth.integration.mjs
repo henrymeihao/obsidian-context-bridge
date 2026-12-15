@@ -155,6 +155,26 @@ test('fresh OAuth + PKCE + MCP read, scoped append and idempotent retry', async 
   const invalid=await rpc(activityWriter,'tools/call',{name:'append_activity',arguments:{...event,event_id:'oauth_invalid_001',evidence:'assistant_proposal',status:'completed'}});
   assert.equal(invalid.result.isError,true);
   assert.equal(activity.sql.prepare('SELECT COUNT(*) AS n FROM shared_activity').get().n,1);
+  assert.ok(!listedTools.some(t=>t.name.endsWith('_working_context')));
+  env.WORKING_CONTEXT='enabled';
+  const tools=(await rpc(token,'tools/list',{})).result.tools;
+  assert.equal(tools.filter(t=>t.name.endsWith('_working_context')).length,2);
+  const task={project:event.project,task_id:event.task_id};
+  const focus={...task,event_id:event.event_id,op:'focus',revision:0,deny:['deploy']};
+  const put=(grant,input)=>rpc(grant,'tools/call',{name:'update_working_context',arguments:input});
+  for(const old of [token,writer,activityWriter,memoryWriter])assert.equal((await put(old,focus)).result.isError,true);
+  const working=await authorize('context:read context:write:working');
+  const call=async p=>{const {result}=await p;assert.ok(!result.isError,result.content[0].text);return JSON.parse(result.content[0].text)};
+  const get=(extra={})=>call(rpc(token,'tools/call',{name:'get_working_context',arguments:{...task,...extra}}));
+  assert.equal((await get()).reason,'unbound');
+  assert.equal((await call(put(working,focus))).revision,1);
+  assert.equal((await call(put(working,focus))).route,'ask');
+  assert.deepEqual((await get()).deny,['deploy']);
+  assert.equal((await get({revision:0})).reason,'version_changed');
+  assert.equal((await get()).summary,event.summary);
+  assert.equal((await rpc(working,'tools/call',{name:'append_activity',arguments:event})).result.isError,true);
+  env.WORKING_CONTEXT='disabled';
+  assert.ok(!(await rpc(working,'tools/list',{})).result.tools.some(t=>t.name.endsWith('_working_context')));
   activity.sql.close();
  } finally {globalThis.fetch=originalFetch;}
 });

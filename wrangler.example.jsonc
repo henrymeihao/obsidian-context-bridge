@@ -10,6 +10,7 @@
     "enabled": false
   },
   "vars": {
+    "WORKING_CONTEXT": "disabled",
     "SEMANTIC_LITE": "disabled",
     "SEMANTIC_POLICY": "off",
     "PUBLIC_ORIGIN": "https://obsidian-context-bridge.YOUR_SUBDOMAIN.workers.dev",

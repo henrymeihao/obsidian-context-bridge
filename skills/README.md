@@ -8,6 +8,10 @@
 
 没有这项授权时，Skill 只能读取或准备待提交记录。服务端仍始终检查 OAuth scope。
 
+## V5.4 工作上下文
+
+参考 [工作上下文](../docs/working-context.md)。Codex 与 ChatGPT 使用各自的 SKILL.md；Gemini 网页端在自定义技能中合并 gemini/sync-shared-context/SKILL.md 的正文。保留原有定制，网页没有技能入口时不要替换全局指令。连接和授权独立于技能安装。
+
 ## Codex
 
 将 `codex/sync-shared-context/` 复制到自己的 Codex skills 目录（例如用户目录下 `.codex/skills/`），保留 `SKILL.md`。若已有同名技能，先合并已有规则，避免覆盖自己的定制。重启或刷新会话，让技能发现机制重新加载。
