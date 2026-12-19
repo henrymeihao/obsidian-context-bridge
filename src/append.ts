@@ -5,7 +5,7 @@ export const DIET_SCOPE = 'context:append:diet';
 const encoder = new TextEncoder();
 const MAX = 1024 * 1024;
 
-async function bytes(response: Response) {
+export async function bytes(response: Response) {
   if (!response.ok) throw new Error(`Append read failed (${response.status}).`);
   const reader = response.body?.getReader();
   const chunks: Uint8Array[] = [];

@@ -65,7 +65,11 @@ npm run deploy
 
 点击连接，在你自己的 Worker 授权页核对客户端、回调地址和请求权限，输入管理员密钥原文。不要填坚果云密码或密钥哈希。界面名称可能随客户端版本不同。
 
-默认必需权限是 `context:read`。Activity 写入另需 `context:write:activity`，饮食追加另需 `context:append:diet`。支持手填 scope 的客户端，Activity 使用 `context:read context:write:activity`；两类写入都需要时申请全部三项。旧授权需重新连接并核对授权页。服务端展示了工具不代表当前令牌有写入权限。
+默认必需权限是 `context:read`。Activity 写入另需 `context:write:activity`，饮食追加另需 `context:append:diet`。旧授权需重新连接并核对授权页。服务端展示了工具不代表当前令牌有写入权限。
+
+Vault 模式下，`capture_inspiration` 需另行授予 `context:append:inspiration`。部署前可在私有 `wrangler.jsonc` 的 `vars` 中设置 `INSPIRATION_DIR` 为库内已有目录（如 `写作/素材`，省略时使用库根目录）。刷新客户端工具并重新授权，保留需要的原有权限。首次写入在指定目录下条件创建 `【灵感池ai版】.md`，仅支持向这一页新增或补充。人工池、看板和其他文件不变。
+
+收到保存请求时先实时读取两池，核对已有作品。跳过同义重复，有增量时复用 AI 池原题。提交 `record_id`、`title`、`thought`、`source` 和 `attribution`（`user` 或 `ai`）。标题、想法与来源均为单行纯文本。重试复用全部参数。服务端按 ID 和规范化想法加归属去重，语义判断由调用方负责。`created` 为新题，`enriched` 为补充，`already_recorded` 和 `duplicate_content` 未新增内容。仅在 `vault_synced=true` 时确认已存。达到 1 MiB 限制或标题歧义时停止，人工核对后再写。
 
 Activity 仅在 `ACCESS_MODE=vault` 下提供；每个客户端分别授权。连接成功后，按 [Skills 安装说明](skills/README.md)安装读写规则，并明确授权例行活动写回。
 
