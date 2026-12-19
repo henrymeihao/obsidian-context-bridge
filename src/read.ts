@@ -1,4 +1,5 @@
 export interface ReadEnv {
+  INSPIRATION_DIR?: string;
   WEBDAV_ROOT: string;
   ALLOWED_NOTES: string;
   ACCESS_MODE?: string;
@@ -35,7 +36,7 @@ function rootUrl(env: ReadEnv): string {
   return 'https://dav.jianguoyun.com/dav/' + root.map(encodeURIComponent).join('/') + '/';
 }
 
-function authorization(env: ReadEnv): string {
+export function authorization(env: ReadEnv): string {
   if (!env.WEBDAV_USERNAME || !env.WEBDAV_PASSWORD) throw new Error('WebDAV is not configured.');
   const bytes = new TextEncoder().encode(`${env.WEBDAV_USERNAME}:${env.WEBDAV_PASSWORD}`);
   return `Basic ${btoa(String.fromCharCode(...bytes))}`;

@@ -176,5 +176,36 @@ test('fresh OAuth + PKCE + MCP read, scoped append and idempotent retry', async 
   env.WORKING_CONTEXT='disabled';
   assert.ok(!(await rpc(working,'tools/list',{})).result.tools.some(t=>t.name.endsWith('_working_context')));
   activity.sql.close();
+  const idea = {name:'capture_inspiration',arguments:{record_id:'sample_idea_01',title:'主题',thought:'初始想法',source:'测试',attribution:'user'}};
+  const scope = 'context:append:inspiration';
+  const discovery2 = await (await request('/.well-known/oauth-authorization-server')).json();
+  assert.ok(discovery2.scopes_supported.includes(scope));
+  for (const client of [token, writer, activityWriter]) {
+    const denied = await rpc(client,'tools/call',idea);
+    assert.equal(denied.result.isError,true);
+    assert.ok(denied.result._meta['mcp/www_authenticate'][0].includes(scope));
+  }
+  env.INSPIRATION_DIR='写作/素材';
+  const ideaWriter = await authorize('context:read '+scope);
+  let pool, writes=0;
+  globalThis.fetch=async (url,init)=>{
+    assert.equal(decodeURIComponent(new URL(url).pathname),'/dav/fixture/写作/素材/【灵感池ai版】.md');
+    if(init.method==='PUT'){
+      assert.equal(init.headers[pool?'If-Match':'If-None-Match'],pool?String(writes):'*');
+      pool=init.body;writes++;
+      return new Response(null,{status:201});
+    }
+    return pool ? new Response(pool,{headers:{etag:String(writes)}}) : new Response(null,{status:404});
+  };
+  const send = async changes => (await rpc(ideaWriter,'tools/call',{...idea,arguments:{...idea.arguments,...changes}})).result;
+  assert.equal(JSON.parse((await send({})).content[0].text).status,'created');
+  assert.equal(JSON.parse((await send({})).content[0].text).status,'already_recorded');
+  assert.equal(JSON.parse((await send({record_id:'sample_idea_02',title:'改名'})).content[0].text).status,'duplicate_content');
+  assert.equal((await send({thought:'改变内容'})).isError,true);
+  assert.equal((await send({record_id:'sample_idea_03',thought:'补充',path:'灵感池.md'})).isError,true);
+  assert.equal(JSON.parse((await send({record_id:'sample_idea_03',thought:'补充'})).content[0].text).status,'enriched');
+  assert.equal(writes,2);
+  assert.equal(pool.match(/^## /gm).length,1);
+  assert.ok(pool.includes('初始想法') && pool.includes('补充'));
  } finally {globalThis.fetch=originalFetch;}
 });
