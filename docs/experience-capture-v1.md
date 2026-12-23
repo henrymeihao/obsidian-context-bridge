@@ -9,27 +9,27 @@ This is a schema/rendering pilot, not a production capture endpoint. It delibera
 - **Memory** remains the store for durable preferences, decisions and reusable conclusions.
 - **Activity** remains the store for project work, deliverables and task status.
 
-Do not store full conversations by default. Store a short attributable excerpt or paraphrase plus the strongest available locator. If no stable URL exists, leave \`source_uri\` absent and preserve \`conversation_id\`, \`message_range\` or \`source_window\`; never fabricate a URL or ID.
+Do not store full conversations by default. Store a short attributable excerpt or paraphrase plus the strongest available locator. If no stable URL exists, leave `source_uri` absent and preserve `conversation_id`, `message_range` or `source_window`; never fabricate a URL or ID.
 
 ## Current contract
 
-The first implementation lives in \`src/experience.ts\`:
+The first implementation lives in `src/experience.ts`:
 
-- \`evidenceSchema\`: source locator, occurred time, attribution, content and storage mode.
-- \`episodeSchema\`: bounded narrative fields and Evidence references.
-- \`captureExperienceSchema\`: validates cross-references and prevents a \`decided\` item from being supported only by an Agent proposal or inference.
-- \`renderEvidence\` / \`renderEpisode\`: render Markdown with quoted YAML scalar values.
-- \`evidencePath\` / \`episodePath\`: deterministic vault-relative paths.
+- `evidenceSchema`: source locator, occurred time, attribution, content and storage mode.
+- `episodeSchema`: bounded narrative fields and Evidence references.
+- `captureExperienceSchema`: validates cross-references and prevents a `decided` item from being supported only by an Agent proposal or inference.
+- `renderEvidence` / `renderEpisode`: render Markdown with quoted YAML scalar values.
+- `evidencePath` / `episodePath`: deterministic vault-relative paths.
 
-The capture envelope requires a caller-generated stable \`capture_id\`; retries must reuse the same ID and exact payload when the future persistence layer is implemented. This pilot does not yet provide idempotent storage.
+The capture envelope requires a caller-generated stable `capture_id`; retries must reuse the same ID and exact payload when the future persistence layer is implemented. This pilot does not yet provide idempotent storage.
 
 ## Manual pilot
 
-Use one real conversation window. Create one Evidence record and one Episode record. Use actual source identifiers only; if the platform does not expose a stable conversation ID, use a truthful date/topic \`source_window\`.
+Use one real conversation window. Create one Evidence record and one Episode record. Use actual source identifiers only; if the platform does not expose a stable conversation ID, use a truthful date/topic `source_window`.
 
 Example Evidence:
 
-\`\`\`json
+```json
 {
   "evidence_id": "ev_20261223_work",
   "source": {
@@ -41,11 +41,11 @@ Example Evidence:
   "evidence_type": "user_statement",
   "content": "最近觉得工作比较无聊，遇到一些环境和权限阻塞，希望能够自己 build 一些东西。"
 }
-\`\`\`
+```
 
 Example Episode:
 
-\`\`\`json
+```json
 {
   "episode_id": "ep_20261223_work_001",
   "title": "重新思考工作与个人创造",
@@ -61,9 +61,9 @@ Example Episode:
   "evidence_refs": ["ev_20261223_work"],
   "tags": ["career", "building", "motivation"]
 }
-\`\`\`
+```
 
-Do not create a \`decided\` item unless an Evidence item of type \`user_statement\` explicitly supports it. An empty decisions array means no decision was recorded; it must not be filled with an Agent's interpretation.
+Do not create a `decided` item unless an Evidence item of type `user_statement` explicitly supports it. An empty decisions array means no decision was recorded; it must not be filled with an Agent's interpretation.
 
 ## Blind-test prompt
 
@@ -91,7 +91,7 @@ Give a clean Agent only the rendered Evidence and Episode Markdown:
 
 ## Explicit non-goals for this pilot
 
-- No MCP \`capture_experience\` tool yet.
+- No MCP `capture_experience` tool yet.
 - No D1 persistence, deduplication, update/merge policy or retry queue yet.
 - No automatic discovery or import of unseen conversations.
 - No changes to existing Memory, Activity, Recall or OAuth grants.
