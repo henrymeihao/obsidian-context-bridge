@@ -6,9 +6,9 @@ const episodeId = z.string().regex(/^ep_[A-Za-z0-9_-]{5,97}$/);
 const captureId = z.string().regex(/^cap_[A-Za-z0-9_-]{4,96}$/);
 const slug = z.string().regex(/^[a-z0-9][a-z0-9_-]{1,79}$/);
 const text = (max: number) => z.string().trim().min(1).max(max);
-const line = (max: number) => text(max).refine(value => !/[\\r\n\\x00-\\x1f]/.test(value), 'Expected a single line.');
+const line = (max: number) => text(max).refine(value => !/[\r\n\x00-\x1f]/.test(value), 'Expected a single line.');
 const dateTime = z.string().datetime({ offset: true });
-const dateOnly = z.string().regex(/^\\d{4}-\\d{2}-\\d{2}$/).refine(value => {
+const dateOnly = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(value => {
   const date = new Date(value + 'T00:00:00.000Z');
   return !Number.isNaN(date.valueOf()) && date.toISOString().slice(0, 10) === value;
 }, 'Expected a real calendar date.');
