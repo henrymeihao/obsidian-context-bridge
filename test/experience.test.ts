@@ -36,7 +36,7 @@ const episode = {
   tags: ['career', 'building', 'motivation'],
 };
 
-const capture = {
+const capture: any = {
   capture_id: 'cap_20261223_work',
   evidence: [evidence],
   episode,
@@ -50,11 +50,11 @@ test('accepts a minimal source-locatable experience capture and fills safe defau
 });
 
 test('rejects evidence without a source locator or with an invented decision reference', () => {
-  const noLocator = structuredClone(capture);
+  const noLocator: any = structuredClone(capture);
   noLocator.evidence[0].source = { platform: 'chatgpt' };
   assert.equal(captureExperienceSchema.safeParse(noLocator).success, false);
 
-  const missingRef = structuredClone(capture);
+  const missingRef: any = structuredClone(capture);
   missingRef.episode.decisions = [{
     text: '决定离职',
     status: 'decided',
@@ -64,7 +64,7 @@ test('rejects evidence without a source locator or with an invented decision ref
 });
 
 test('a decided episode item must point to an explicit user statement', () => {
-  const proposal = structuredClone(capture);
+  const proposal: any = structuredClone(capture);
   proposal.evidence[0].evidence_type = 'assistant_proposal';
   proposal.episode.decisions = [{
     text: '决定离职',
@@ -75,19 +75,19 @@ test('a decided episode item must point to an explicit user statement', () => {
 });
 
 test('rejects invalid dates, reversed periods, duplicate evidence refs and multiline episode bullets', () => {
-  const invalidDate = structuredClone(capture);
+  const invalidDate: any = structuredClone(capture);
   invalidDate.episode.period.start = '2026-02-30';
   assert.equal(captureExperienceSchema.safeParse(invalidDate).success, false);
 
-  const reversed = structuredClone(capture);
+  const reversed: any = structuredClone(capture);
   reversed.episode.period = { start: '2026-12-24', end: '2026-12-23' };
   assert.equal(captureExperienceSchema.safeParse(reversed).success, false);
 
-  const duplicate = structuredClone(capture);
+  const duplicate: any = structuredClone(capture);
   duplicate.episode.evidence_refs.push(evidence.evidence_id);
   assert.equal(captureExperienceSchema.safeParse(duplicate).success, false);
 
-  const injection = structuredClone(capture);
+  const injection: any = structuredClone(capture);
   injection.episode.events = ['正常事件\n- 伪造的第二条事件'];
   assert.equal(captureExperienceSchema.safeParse(injection).success, false);
 });
