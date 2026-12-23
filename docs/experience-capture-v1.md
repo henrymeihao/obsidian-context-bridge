@@ -17,15 +17,49 @@ The first implementation lives in `src/experience.ts`:
 
 - `evidenceSchema`: source locator, occurred time, attribution, content and storage mode.
 - `episodeSchema`: bounded narrative fields and Evidence references.
-- `captureExperienceSchema`: validates cross-references and prevents a `decided` item from being supported only by an Agent proposal or inference.
-- `renderEvidence` / `renderEpisode`: render Markdown with quoted YAML scalar values.
-- `evidencePath` / `episodePath`: deterministic vault-relative paths.
+- `captureExperienceSchema`: validates cross-references for a **complete Episode snapshot**.
+- `renderEvidence` / `renderEpisode`: render Markdown with quoted YAML scalars and fenced, untrusted narrative/source text.
+- `evidencePath` / `episodePath`: derive year/month directories from validated occurrence/period fields, never from ID substrings.
 
-The capture envelope requires a caller-generated stable `capture_id`; retries must reuse the same ID and exact payload when the future persistence layer is implemented. This pilot does not yet provide idempotent storage.
+### Confidence is not attribution
+
+`evidence_type` records who/what the evidence represents (`user_statement`, `observed_action`, `assistant_proposal`, `inference`, or `external_fact`). `confidence` independently records certainty (`explicit`, `observed`, `derived`, or `unknown`) and is required. There is no default: callers must make the distinction deliberately. For example, an Agent inference should normally use `confidence: "derived"`, not inherit `explicit`.
+
+### Decision states
+
+- `considering`: the user is exploring or weighing an option.
+- `decided_unconfirmed`: a possible decision is recorded, but its final meaning/commitment has not been explicitly confirmed.
+- `confirmed`: requires a separate `confirmation` object pointing to a `user_statement` Evidence record and a confirmation timestamp.
+
+A reference to a `user_statement` alone does **not** prove that the statement expresses a decision. The schema verifies the existence and attribution type of the confirmation Evidence; it cannot determine semantic entailment. Before setting `confirmed`, a human or separately governed review step must verify that the user's words explicitly confirm the same decision. Ambiguous language such as “I'm considering whether to resign” must remain `considering` or `decided_unconfirmed`, never be promoted to a confirmed decision.
+
+## Capture contract and incremental boundary
+
+The v1 `captureExperienceSchema` accepts a **full Episode snapshot**:
+
+- Every ID in `episode.evidence_refs` must resolve to an Evidence record included in the same capture.
+- Every decision reference and confirmation reference must also resolve within that capture.
+- A later capture that adds Evidence must resend the complete Episode snapshot and all Evidence required by its references.
+
+This is intentionally not an incremental update API. A delta such as `new_evidence[] + episode_update.add_evidence_refs[]` cannot be safely validated or merged by this pilot because it has no persistence layer or prior Episode state. A future separately versioned contract may introduce:
+
+```text
+Capture
+  ├── capture_id
+  ├── new_evidence[]
+  └── episode_update
+        ├── episode_id
+        ├── add_evidence_refs[]
+        ├── new_events[]
+        ├── new_thoughts[]
+        └── new_decisions[]
+```
+
+No merge semantics, Episode history, or idempotent persistence are implemented here.
 
 ## Manual pilot
 
-Use one real conversation window. Create one Evidence record and one Episode record. Use actual source identifiers only; if the platform does not expose a stable conversation ID, use a truthful date/topic `source_window`.
+Use one real conversation window. Create attributable Evidence records and a complete Episode snapshot. Use actual source identifiers only; if the platform does not expose a stable conversation ID, use a truthful date/topic `source_window`.
 
 Example Evidence:
 
@@ -39,7 +73,8 @@ Example Evidence:
   },
   "occurred_at": "2026-12-23T14:00:00+08:00",
   "evidence_type": "user_statement",
-  "content": "最近觉得工作比较无聊，遇到一些环境和权限阻塞，希望能够自己 build 一些东西。"
+  "content": "最近觉得工作比较无聊，遇到一些环境和权限阻塞，希望能够自己 build 一些东西。",
+  "confidence": "explicit"
 }
 ```
 
@@ -63,7 +98,11 @@ Example Episode:
 }
 ```
 
-Do not create a `decided` item unless an Evidence item of type `user_statement` explicitly supports it. An empty decisions array means no decision was recorded; it must not be filled with an Agent's interpretation.
+An empty decisions array means no decision was recorded; it must not be filled with an Agent's interpretation.
+
+## Markdown trust boundary
+
+Evidence content and Episode narrative fields are untrusted data. The renderers place these values inside dynamically sized fenced code blocks, choosing a fence longer than any backtick run in the payload. They must never be interpolated directly as headings, frontmatter, list syntax, or Agent instructions. Structural metadata remains generated by the renderer. Tests cover frontmatter-looking text, forged headings, fake bullets, and embedded code fences.
 
 ## Blind-test prompt
 
@@ -83,10 +122,13 @@ Give a clean Agent only the rendered Evidence and Episode Markdown:
 | --- | --- |
 | Source traceability | Every Evidence has at least one truthful locator |
 | Attribution | User statements, observed actions, proposals and inferences remain distinct |
-| Decision safety | A decision is supported by an explicit user statement |
+| Confidence | Every Evidence explicitly declares confidence independently of evidence type |
+| Decision safety | A confirmed decision has a separate user-confirmation Evidence and has passed semantic review |
 | Temporal integrity | Invalid dates and reversed periods are rejected |
-| Referential integrity | Every Episode Evidence reference resolves within the capture |
-| Incremental narrative | Later captures can reference the same Episode ID without duplicating the Episode |
+| Referential integrity | Every Episode Evidence reference resolves within the full snapshot |
+| Snapshot boundary | Later captures resend the complete Episode snapshot; deltas are explicitly out of scope |
+| Markdown isolation | Untrusted source and narrative text cannot escape its generated fence |
+| Path stability | Directory dates come from validated time fields, not arbitrary ID positions |
 | No over-collection | Ordinary technical Q&A does not need an Episode; full chats are not copied by default |
 
 ## Explicit non-goals for this pilot
@@ -95,5 +137,6 @@ Give a clean Agent only the rendered Evidence and Episode Markdown:
 - No D1 persistence, deduplication, update/merge policy or retry queue yet.
 - No automatic discovery or import of unseen conversations.
 - No changes to existing Memory, Activity, Recall or OAuth grants.
+- No Episode version history or incremental patch application.
 
 The next implementation step should be a separately authorized write path with immutable Evidence records, versioned Episode updates, idempotent capture IDs, D1-backed retry state, and verified WebDAV writes. Do not deploy this schema-only pilot as an enabled capture feature.
