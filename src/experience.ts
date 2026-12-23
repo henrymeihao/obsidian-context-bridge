@@ -1,6 +1,9 @@
 import { z } from 'zod';
 
-const id = z.string().regex(/^[A-Za-z0-9_-]{8,100}$/);\nconst evidenceId = z.string().regex(/^ev_[A-Za-z0-9_-]{5,97}$/);\nconst episodeId = z.string().regex(/^ep_[A-Za-z0-9_-]{5,97}$/);\nconst captureId = z.string().regex(/^cap_[A-Za-z0-9_-]{4,96}$/);
+const id = z.string().regex(/^[A-Za-z0-9_-]{8,100}$/);
+const evidenceId = z.string().regex(/^ev_[A-Za-z0-9_-]{5,97}$/);
+const episodeId = z.string().regex(/^ep_[A-Za-z0-9_-]{5,97}$/);
+const captureId = z.string().regex(/^cap_[A-Za-z0-9_-]{4,96}$/);
 const slug = z.string().regex(/^[a-z0-9][a-z0-9_-]{1,79}$/);
 const text = (max: number) => z.string().trim().min(1).max(max);
 const line = (max: number) => text(max).refine(value => !/[\r\n\x00-\x1f]/.test(value), 'Expected a single line.');
