@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-const id = z.string().regex(/^[A-Za-z0-9_-]{8,100}$/);
+const id = z.string().regex(/^[A-Za-z0-9_-]{8,100}$/);\nconst evidenceId = z.string().regex(/^ev_[A-Za-z0-9_-]{5,97}$/);\nconst episodeId = z.string().regex(/^ep_[A-Za-z0-9_-]{5,97}$/);\nconst captureId = z.string().regex(/^cap_[A-Za-z0-9_-]{4,96}$/);
 const slug = z.string().regex(/^[a-z0-9][a-z0-9_-]{1,79}$/);
 const text = (max: number) => z.string().trim().min(1).max(max);
 const line = (max: number) => text(max).refine(value => !/[\r\n\x00-\x1f]/.test(value), 'Expected a single line.');
@@ -19,7 +19,7 @@ export const evidenceTypes = z.enum([
 ]);
 
 export const evidenceSchema = z.object({
-  evidence_id: id,
+  evidence_id: evidenceId,
   source: z.object({
     platform: slug,
     agent: line(80).optional(),
@@ -47,7 +47,7 @@ export const episodeDecisionSchema = z.object({
 }).strict();
 
 export const episodeSchema = z.object({
-  episode_id: id,
+  episode_id: episodeId,
   title: line(160),
   period: z.object({ start: dateOnly, end: dateOnly }).strict(),
   status: z.enum(['emerging', 'ongoing', 'resolved', 'dormant']),
@@ -70,7 +70,7 @@ export const episodeSchema = z.object({
 });
 
 export const captureExperienceSchema = z.object({
-  capture_id: id,
+  capture_id: captureId,
   evidence: z.array(evidenceSchema).min(1).max(20),
   episode: episodeSchema,
 }).strict().superRefine((capture, ctx) => {
