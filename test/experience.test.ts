@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   captureExperienceSchema,
+  episodeSchema,
   evidencePath,
   episodePath,
   renderEvidence,
@@ -9,36 +10,36 @@ import {
 } from '../src/experience.js';
 
 const evidence = {
-  evidence_id: 'ev_20261223_work',
+  evidence_id: 'ev_20261223_pottery',
   source: {
     platform: 'chatgpt',
     agent: 'gpt-6',
-    source_window: '2026-12-22 至 2026-12-23：工作状态与个人创造讨论',
+    source_window: 'Synthetic pottery class discussion',
   },
   occurred_at: '2026-12-23T14:00:00+08:00',
   evidence_type: 'user_statement',
-  content: '最近觉得工作比较无聊，遇到一些环境和权限阻塞，希望能够自己 build 一些东西。',
+  content: '看了陶艺课介绍，我对拉坯很好奇，正在考虑报名。周末还有名额吗？',
   confidence: 'explicit',
 };
 
 const episode = {
-  episode_id: 'ep_20261223_work_001',
-  title: '重新思考工作与个人创造',
+  episode_id: 'ep_20261223_pottery_001',
+  title: '挑选陶艺课',
   period: { start: '2026-12-22', end: '2026-12-23' },
   status: 'ongoing',
-  context: '近期对日常工作体验感到乏味。',
-  events: ['工作中遇到环境和权限方面的阻塞', '表达希望自己 build 产品'],
-  thoughts: ['希望拥有更多自主创造的空间'],
-  emotions: ['无聊'],
+  context: '正在考虑报名陶艺课。',
+  events: ['查看课程介绍', '询问周末名额'],
+  thoughts: ['考虑报名'],
+  emotions: ['好奇'],
   decisions: [],
-  open_questions: ['如何在现有工作之外建立自己的创造性项目？'],
+  open_questions: ['周末还有名额吗？'],
   changes: [],
   evidence_refs: [evidence.evidence_id],
-  tags: ['career', 'building', 'motivation'],
+  tags: ['pottery', 'craft', 'class'],
 };
 
 const capture: any = {
-  capture_id: 'cap_20261223_work',
+  capture_id: 'cap_20261223_pottery',
   evidence: [evidence],
   episode,
 };
@@ -53,8 +54,27 @@ test('requires confidence independently from evidence attribution', () => {
 
   const inference: any = structuredClone(capture);
   inference.evidence[0].evidence_type = 'inference';
+  assert.equal(captureExperienceSchema.safeParse(inference).success, false);
   inference.evidence[0].confidence = 'derived';
   assert.equal(captureExperienceSchema.parse(inference).evidence[0].confidence, 'derived');
+});
+
+test('v1 only renders inline evidence and rejects unsupported storage modes', () => {
+  const parsed = captureExperienceSchema.parse(capture);
+  assert.equal(parsed.evidence[0].content_storage, 'inline');
+  assert.ok(renderEvidence(parsed.evidence[0], evidence.occurred_at).includes(evidence.content));
+  for (const content_storage of ['external_ref', 'archived']) {
+    assert.equal(captureExperienceSchema.safeParse({ ...capture, evidence: [{ ...evidence, content_storage }] }).success, false);
+  }
+});
+
+test('both snapshot limits accept 20 and reject 21 independently', () => {
+  const items = Array.from({ length: 21 }, (_, i) => ({ ...evidence, evidence_id: 'ev_sample_' + i }));
+  const refs = items.map(item => item.evidence_id);
+  const full = { ...episode, evidence_refs: refs.slice(0, 20) };
+  assert.ok(captureExperienceSchema.safeParse({ ...capture, episode: full, evidence: items.slice(0, 20) }).success);
+  assert.equal(captureExperienceSchema.safeParse({ ...capture, episode: full, evidence: items }).success, false);
+  assert.equal(episodeSchema.safeParse({ ...episode, evidence_refs: refs }).success, false);
 });
 
 test('rejects evidence without a source locator or with an invented decision reference', () => {
@@ -64,7 +84,7 @@ test('rejects evidence without a source locator or with an invented decision ref
 
   const missingRef: any = structuredClone(capture);
   missingRef.episode.decisions = [{
-    text: '决定离职',
+    text: '决定报名陶艺课',
     status: 'decided_unconfirmed',
     evidence_refs: ['ev_missing_001'],
   }];
@@ -74,7 +94,7 @@ test('rejects evidence without a source locator or with an invented decision ref
 test('a decision is not confirmed merely because it references a user statement', () => {
   const ambiguous: any = structuredClone(capture);
   ambiguous.episode.decisions = [{
-    text: '决定离职',
+    text: '决定报名陶艺课',
     status: 'decided_unconfirmed',
     evidence_refs: [evidence.evidence_id],
   }];
@@ -82,7 +102,7 @@ test('a decision is not confirmed merely because it references a user statement'
 
   const noConfirmation: any = structuredClone(capture);
   noConfirmation.episode.decisions = [{
-    text: '决定离职',
+    text: '决定报名陶艺课',
     status: 'confirmed',
     evidence_refs: [evidence.evidence_id],
   }];
@@ -92,7 +112,7 @@ test('a decision is not confirmed merely because it references a user statement'
   proposalConfirmation.evidence[0].evidence_type = 'assistant_proposal';
   proposalConfirmation.evidence[0].confidence = 'derived';
   proposalConfirmation.episode.decisions = [{
-    text: '决定离职',
+    text: '决定报名陶艺课',
     status: 'confirmed',
     evidence_refs: [evidence.evidence_id],
     confirmation: { evidence_ref: evidence.evidence_id, confirmed_at: '2026-12-23T15:00:00+08:00' },
@@ -107,17 +127,31 @@ test('a confirmed decision requires explicit user-confirmation evidence', () => 
     source: { platform: 'chatgpt', source_window: '2026-12-23 explicit user confirmation' },
     occurred_at: '2026-12-23T15:00:00+08:00',
     evidence_type: 'user_statement',
-    content: '我已经决定离职。',
+    content: '我已经决定报名陶艺课。',
     confidence: 'explicit',
   });
   confirmed.episode.evidence_refs.push('ev_20261223_confirm');
   confirmed.episode.decisions = [{
-    text: '决定离职',
+    text: '决定报名陶艺课',
     status: 'confirmed',
     evidence_refs: [evidence.evidence_id],
     confirmation: { evidence_ref: 'ev_20261223_confirm', confirmed_at: '2026-12-23T15:00:00+08:00' },
   }];
   assert.equal(captureExperienceSchema.safeParse(confirmed).success, true);
+
+  for (const ref of confirmed.episode.evidence_refs) {
+    const incomplete = structuredClone(confirmed);
+    incomplete.episode.evidence_refs = [ref];
+    assert.equal(captureExperienceSchema.safeParse(incomplete).success, false);
+  }
+  const reused = structuredClone(confirmed);
+  reused.episode.decisions[0].confirmation.evidence_ref = evidence.evidence_id;
+  assert.equal(captureExperienceSchema.safeParse(reused).success, false);
+  confirmed.evidence[1].evidence_type = 'assistant_proposal';
+  assert.equal(captureExperienceSchema.safeParse(confirmed).success, false);
+  confirmed.evidence[1].evidence_type = 'user_statement';
+  confirmed.evidence[1].confidence = 'unknown';
+  assert.equal(captureExperienceSchema.safeParse(confirmed).success, false);
 });
 
 test('rejects invalid dates, reversed periods, duplicate refs and multiline single-line fields', () => {
@@ -155,8 +189,8 @@ test('v1 capture is a full Episode snapshot, not an incremental patch', () => {
 
 test('derives paths from validated temporal fields rather than arbitrary ID characters', () => {
   const parsed = captureExperienceSchema.parse(capture);
-  assert.equal(evidencePath(parsed.evidence[0]), 'Agent共享/Evidence/2026/12/ev_20261223_work.md');
-  assert.equal(episodePath(parsed.episode), 'Agent共享/Episodes/2026/12/ep_20261223_work_001.md');
+  assert.equal(evidencePath(parsed.evidence[0]), 'Agent共享/Evidence/2026/12/ev_20261223_pottery.md');
+  assert.equal(episodePath(parsed.episode), 'Agent共享/Episodes/2026/12/ep_20261223_pottery_001.md');
 
   const arbitraryIds: any = structuredClone(capture);
   arbitraryIds.evidence[0].evidence_id = 'ev_abcdefg';

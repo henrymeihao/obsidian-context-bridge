@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-const id = z.string().regex(/^[A-Za-z0-9_-]{8,100}$/);
+const MAX_SNAPSHOT_EVIDENCE = 20;
 const evidenceId = z.string().regex(/^ev_[A-Za-z0-9_-]{5,97}$/);
 const episodeId = z.string().regex(/^ep_[A-Za-z0-9_-]{5,97}$/);
 const captureId = z.string().regex(/^cap_[A-Za-z0-9_-]{4,96}$/);
@@ -38,24 +38,30 @@ export const evidenceSchema = z.object({
   occurred_at: dateTime,
   evidence_type: evidenceTypes,
   content: text(4000),
-  content_storage: z.enum(['inline', 'external_ref', 'archived']).default('inline'),
+  content_storage: z.literal('inline').default('inline'),
   // Confidence describes certainty, independently of who/what produced the evidence.
   // It is required so an inference can never silently inherit "explicit" confidence.
   confidence: z.enum(['explicit', 'observed', 'derived', 'unknown']),
-}).strict();
+}).strict().refine(item => item.evidence_type !== 'inference' || ['derived', 'unknown'].includes(item.confidence), {
+  path: ['confidence'],
+  message: 'Inference requires derived or unknown confidence.',
+});
 
 export const episodeDecisionSchema = z.object({
   text: line(1000),
   status: z.enum(['considering', 'decided_unconfirmed', 'confirmed']),
   occurred_at: dateTime.optional(),
-  evidence_refs: z.array(id).min(1).max(12),
+  evidence_refs: z.array(evidenceId).min(1).max(12),
   confirmation: z.object({
-    evidence_ref: id,
+    evidence_ref: evidenceId,
     confirmed_at: dateTime,
   }).strict().optional(),
 }).strict().superRefine((decision, ctx) => {
   if (decision.status === 'confirmed' && !decision.confirmation) {
     ctx.addIssue({ code: 'custom', path: ['confirmation'], message: 'A confirmed decision requires an explicit user-confirmation evidence reference.' });
+  }
+  if (decision.confirmation && decision.evidence_refs.includes(decision.confirmation.evidence_ref)) {
+    ctx.addIssue({ code: 'custom', path: ['confirmation', 'evidence_ref'], message: 'Confirmation must use separate Evidence.' });
   }
   if (decision.status !== 'confirmed' && decision.confirmation) {
     ctx.addIssue({ code: 'custom', path: ['confirmation'], message: 'Confirmation metadata is only valid for a confirmed decision.' });
@@ -74,20 +80,29 @@ export const episodeSchema = z.object({
   decisions: z.array(episodeDecisionSchema).max(20).default([]),
   open_questions: z.array(line(1000)).max(20).default([]),
   changes: z.array(line(1000)).max(30).default([]),
-  evidence_refs: z.array(id).min(1).max(50),
+  evidence_refs: z.array(evidenceId).min(1).max(MAX_SNAPSHOT_EVIDENCE),
   tags: z.array(slug).max(12).default([]),
 }).strict().superRefine((episode, ctx) => {
   if (episode.period.end < episode.period.start) {
     ctx.addIssue({ code: 'custom', message: 'Episode period.end must not precede period.start.' });
   }
-  if (new Set(episode.evidence_refs).size !== episode.evidence_refs.length) {
+  const refs = new Set(episode.evidence_refs);
+  for (const [index, decision] of episode.decisions.entries()) {
+    if (decision.evidence_refs.some(ref => !refs.has(ref))) {
+      ctx.addIssue({ code: 'custom', path: ['decisions', index, 'evidence_refs'], message: 'Decision support must belong to the Episode.' });
+    }
+    if (decision.confirmation && !refs.has(decision.confirmation.evidence_ref)) {
+      ctx.addIssue({ code: 'custom', path: ['decisions', index, 'confirmation', 'evidence_ref'], message: 'Confirmation must belong to the Episode.' });
+    }
+  }
+  if (refs.size !== episode.evidence_refs.length) {
     ctx.addIssue({ code: 'custom', message: 'Episode evidence_refs must be unique.' });
   }
 });
 
 export const captureExperienceSchema = z.object({
   capture_id: captureId,
-  evidence: z.array(evidenceSchema).min(1).max(20),
+  evidence: z.array(evidenceSchema).min(1).max(MAX_SNAPSHOT_EVIDENCE),
   // v1 is a complete Episode snapshot, not a patch/delta.
   episode: episodeSchema,
 }).strict().superRefine((capture, ctx) => {
@@ -101,18 +116,12 @@ export const captureExperienceSchema = z.object({
     }
   }
   for (const [index, decision] of capture.episode.decisions.entries()) {
-    for (const ref of decision.evidence_refs) {
-      const evidence = evidenceById.get(ref);
-      if (!evidence) {
-        ctx.addIssue({ code: 'custom', path: ['episode', 'decisions', index, 'evidence_refs'], message: 'Unknown decision evidence reference: ' + ref });
-      }
-    }
     if (decision.confirmation) {
       const confirmationEvidence = evidenceById.get(decision.confirmation.evidence_ref);
       if (!confirmationEvidence) {
         ctx.addIssue({ code: 'custom', path: ['episode', 'decisions', index, 'confirmation', 'evidence_ref'], message: 'Unknown confirmation evidence reference: ' + decision.confirmation.evidence_ref });
-      } else if (confirmationEvidence.evidence_type !== 'user_statement') {
-        ctx.addIssue({ code: 'custom', path: ['episode', 'decisions', index, 'confirmation', 'evidence_ref'], message: 'Decision confirmation must reference a user_statement Evidence.' });
+      } else if (confirmationEvidence.evidence_type !== 'user_statement' || confirmationEvidence.confidence !== 'explicit') {
+        ctx.addIssue({ code: 'custom', path: ['episode', 'decisions', index, 'confirmation', 'evidence_ref'], message: 'Decision confirmation must reference an explicit user statement.' });
       }
     }
   }
