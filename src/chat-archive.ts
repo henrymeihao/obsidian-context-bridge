@@ -316,10 +316,11 @@ export async function recallEpisodes(env: SearchEnv, raw: unknown) {
   const latest = value.mode === 'current' ? `AND NOT EXISTS (SELECT 1 FROM episode_records newer WHERE newer.vault=e.vault AND newer.episode_id=e.episode_id AND newer.revision>e.revision)` : '';
   const rows = await db.prepare(`SELECT e.* FROM episode_records e WHERE e.vault=? AND e.period_end>=? AND e.period_start<=?
     AND (?='' OR EXISTS (SELECT 1 FROM json_each(e.tags) WHERE lower(value)=lower(?)))
-    AND EXISTS (SELECT 1 FROM json_tree(e.payload) WHERE type='text' AND instr(lower(atom),lower(?))>0) ${latest}
+    AND (EXISTS (SELECT 1 FROM json_tree(e.payload) WHERE type='text' AND instr(lower(atom),lower(?))>0)
+      OR EXISTS (SELECT 1 FROM json_each(e.evidence_payload) ev WHERE instr(lower(json_extract(ev.value,'$.content')),lower(?))>0)) ${latest}
     ORDER BY e.period_start DESC,e.episode_id,e.revision DESC LIMIT ?`)
-    .bind(env.WEBDAV_ROOT, from, to, value.topic || '', value.topic || '', value.query, value.limit).all<EpisodeRow>();
-  return { query: value.query, topic: value.topic || null, mode: value.mode, matches: rows.results.map(row => ({ ...JSON.parse(row.payload), revision: row.revision, capture_id: row.capture_id, evidence: JSON.parse(row.evidence_payload), path: episodeRecordPath(JSON.parse(row.payload) as Episode, row.revision), evidence_paths: (JSON.parse(row.evidence_payload) as Evidence[]).map(evidencePath), vault_synced: !!row.vault_synced, occurred_at: row.period_start })), insufficient_evidence: rows.results.length === 0, coverage: 'Only submitted Episodes and their supplied Evidence are searchable. This tool does not inspect unseen chats or reconstruct omitted messages.' };
+    .bind(env.WEBDAV_ROOT, from, to, value.topic || '', value.topic || '', value.query, value.query, value.limit + 1).all<EpisodeRow>();
+  return { query: value.query, topic: value.topic || null, mode: value.mode, candidate_truncated: rows.results.length > value.limit, matches: rows.results.slice(0, value.limit).map(row => ({ ...JSON.parse(row.payload), revision: row.revision, capture_id: row.capture_id, evidence: JSON.parse(row.evidence_payload), path: episodeRecordPath(JSON.parse(row.payload) as Episode, row.revision), evidence_paths: (JSON.parse(row.evidence_payload) as Evidence[]).map(evidencePath), vault_synced: !!row.vault_synced, occurred_at: row.period_start })), insufficient_evidence: rows.results.length === 0, coverage: 'Only submitted Episodes and their supplied Evidence are searchable. This tool does not inspect unseen chats or reconstruct omitted messages.' };
 }
 export async function syncEpisodes(env: SearchEnv, fetcher: typeof fetch = fetch) {
   const db = database(env);

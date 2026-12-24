@@ -1,5 +1,9 @@
 # 最短部署指南
 
+## 0.11.1 主动记忆修复
+
+本版只改 MCP 指令和 Episode/Evidence 召回，不改 D1 schema、OAuth scopes、已保存数据或 Cron。已经运行 0.10.0 的环境无需重新迁移、重新授权或补录历史；部署时必须保留现有私有 wrangler 配置、D1/KV、Secrets 引用和变量。先运行完整 Check CI，确认现有生产版本可回滚，部署后只读验证 `/health`、旧工具及真实 Episode 原话召回。客户端模板单独升级，真实自然触发验收不得用生产合成数据冒充。
+
 ## Chat Archive / Episode 0.10.0（本次隔离实现，未自动启用）
 
 先在目标 D1 执行 `migrations/0007_chat_archive_episode.sql`，并保留 0.9.0 的 `XHS_DOCUMENT_DIR`、`INSPIRATION_DIR`、SEARCH_DB、KV 和现有 OAuth 配置。新接口只在 `ACCESS_MODE=vault` 下出现，分别使用独立的 `context:write:chat-archive` 与 `context:write:episodes` scope；没有这些 scope 的客户端只能继续使用既有读/写工具。不要把新 scope 追加到旧 token，需由客户端重新授权。

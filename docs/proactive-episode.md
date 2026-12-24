@@ -1,6 +1,6 @@
-# ChatGPT 主动记忆 0.11.0
+# 跨客户端主动记忆 0.11.1
 
-本阶段同步插件 1.2.0 的 [ChatGPT 规则](../skills/chatgpt/sync-shared-context/SKILL.md)。沿用 Worker 0.10.0 的 Episode API，服务端版本和数据表无变化。公开模板不携带任何账户的个人授权。部署模板时保留账户自己的授权边界，撤销或暂停优先。
+0.11.1 统一 [ChatGPT](../skills/chatgpt/sync-shared-context/SKILL.md)、[Codex](../skills/codex/sync-shared-context/SKILL.md)、[Gemini](../skills/gemini/sync-shared-context/SKILL.md) 及仓库插件规则。Worker MCP 指令与工具描述使用同一分流规则；Episode 检索同时匹配 Evidence 原文，保留当前/时间线、独立标签过滤，并返回 candidate_truncated。recall_memory 同样纳入 Evidence 正文、focus 和 Episode 修订去重。无需修改 D1 schema 或重新导入记录。公开模板不携带任何账户的个人授权。部署模板时保留账户自己的授权边界，撤销或暂停优先。
 
 用户明确选择开启日常记录并授予读取和 `context:write:episodes` 后，客户端可在回复前主动保存值得继续的经历。跨会话依靠检索和来源核对，客户端可能未加载规则或漏掉话题。此功能不提供后台监听、全量归档或定时 AI 提取。
 
@@ -20,3 +20,14 @@
 | 同步返回 pending | 不报告已同步，重试沿用原始载荷与 ID |
 
 分别记录实际触发、写入与同步情况。手动调用 API 只能证明接口可用。移除本次规则可恢复上一版客户端行为，已保存的历史保留。
+
+## 独立客户端验收与来源质量
+
+ChatGPT、Codex、Antigravity 分别确认已加载 0.11.1 规则、当前工具清单、用户授权和 OAuth scope（不因另一客户端有授权而继承）。记录自然触发率、是否先查询、判重/修订、vault_synced 和排除场景；无调用只能从客户端轨迹发现，Worker 日志不能证明自然触发。测试账号与 Vault 必须隔离，明确标记合成数据，只在获授权的测试模式中保存；正常用户生产环境绝不写入此表中的示例。真实使用验收采用实际发生的普通对话，不要求用户制造经历或反复说“记住”。
+
+| 额外验收 | 预期 |
+| --- | --- |
+| 用户原话只在 Evidence、未出现在归纳后的 Episode | 两种 Recall 可召回该 Episode；不匹配只存在于 source 元数据的文本 |
+| 题目过宽导致 candidate_truncated，或仅旧修订使用原短语 | 缩小查询、用 timeline 验证后才决定新建或修订 |
+| 捕获包含助手分析与用户陈述 | 独立证据归属；不能以一条用户原话支持不相干事实 |
+| 日期为未来计划、消息来源不完整 | period 按实际发生/讨论区间，计划截止日期在 context；缺可靠来源不编造 |

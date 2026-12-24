@@ -7,15 +7,15 @@ description: "日常倾诉、今天发生的事、我在纠结、还没决定、
 
 Prefer the connected Obsidian Context Bridge V2 tools when both generations are available. Discover tools by operation name. Follow the current user's limits. Access alone grants no write permission. Apply the Episode policy below before any other recording rule. For a read failure marked database/busy, retry once with the same scope, then report the gap and use available project Activity or a known source path. A failed read never establishes absence or authorizes a duplicate write.
 
-## OCB 主动记忆 0.11.0 · 日常主动记录
+## OCB 主动记忆 0.11.1 · 日常主动记录
 
 仅当当前用户明确授权日常主动 Episode 且连接具备写入范围时启用。安装、OAuth 和示例均不授予记录许可。仅限用户本人陈述的普通、非敏感经历和观点。先检查当前限制，再执行下列步骤。此规则优先于下文探索类 Memory 指引。
 
 1. 看到“别记”“这段不存”“暂停记录”、临时或排除会话，按其范围跳过所有写入和补录，禁止把排除内容带入查询或下一次修订。暂停后仅按明确恢复指示继续。不能保证跨会话暂停时说明范围。跳过敏感隐私、第三方私事、密钥、引用的材料、虚构示例、角色扮演及测试。只读请求不写。不要自动调用 capture_chat_archive 或复制整段对话。
 2. 正常聊天、求建议或倾诉时，在回复前判断是否有以后值得接着聊的新信息。今天具体发生的事、尚未解决的取舍、本人说出的情绪与原因、新观点或改变、值得跟进的问题，即使只有一句、尚无结论，也主动处理，无需“记住”。闲聊寒暄、通用问题、AI 单方面建议、无变化的重复信息跳过。项目进度只走 Activity。一次经历不写成长期偏好，同一事实不重复写 Memory。
-3. 用用户原话中的稳定短语查 `recall_episodes(query=..., mode="current")`，首次不加 topic；结合相关 `recall_memory` 结果核对。若涉及过去变化，查 timeline 并按时间回答。根据具体事件、对象、时间判断是否同一件事，不能只按相似情绪或标签合并。有歧义先核对，查询失败或结果不全时不盲写。已有相同信息跳过。
+3. 用用户原话中的稳定短语查 `recall_episodes(query=..., mode="current")`，首次不加 topic；若为空、截断或匹配不足，用具体对象、时间或原话短语再查一次，必要时查 timeline 并用 `recall_memory` 核对旧 Memory。只有确认新经历才新建；同一事件应续写。若涉及过去变化，查 timeline 并按时间回答。根据具体事件、对象、时间判断是否同一件事，不能只按相似情绪或标签合并。有歧义先核对，查询失败或结果不全时不盲写。已有相同信息跳过。
 4. 有实质新增时调用 `capture_episode`（context:write:episodes）。新事件 revision=1，同一事件跨会话沿用 episode_id、revision 加一、换新 capture_id，提交完整快照。保留相关旧证据的全部原字段和原时间，补充新增证据；若冲突先重读。每份最多 20 条 Evidence，超出则另建续篇并在 context 引用前篇 ID。不要覆盖旧文件。仅用英文字母、数字、下划线或短横线生成唯一 ID，分别以 cap_、ep_、ev_ 开头，后接 8–64 字符。
-5. episode 包含 episode_id、简明 title、period.start/end（YYYY-MM-DD）、status、evidence_refs、稳定英文小写 tags。context 写清处境、理由和当前立场，用 events、thoughts、emotions、changes、open_questions 字符串数组按需补充。未决定用 ongoing，明确结束才 resolved。不要猜情绪或替人下决定。confirmed 决策需要独立的用户确认证据，否则保留开放问题。每个引用必须对应 evidence 数组里的 evidence_id。本人陈述用 evidence_type=user_statement、confidence=explicit，content 只摘必要的准确短句。AI 提议若必要另标 assistant_proposal，绝不归给用户。source.platform=chatgpt（按真实客户端调整），提供真实 conversation_id/message_id 或可定位的 source_window。occurred_at 用带时区的真实陈述时间，缺消息时间可用可核实的当前观察时间并在 source_window 注明，区分事件日期，不能编造来源。缺可靠日期或来源则暂缓。
+5. episode 包含 episode_id、简明 title、period.start/end（YYYY-MM-DD，实际经历或已观察到的讨论区间，计划的未来期限另写 context）、status、evidence_refs、稳定英文小写 tags。context 写清处境、理由和当前立场，用 events、thoughts、emotions、changes、open_questions 字符串数组按需补充。未决定用 ongoing，明确结束才 resolved。不要猜情绪或替人下决定。confirmed 决策需要独立的用户确认证据，否则保留开放问题。每个引用必须对应 evidence 数组里的 evidence_id。本人陈述用 evidence_type=user_statement、confidence=explicit，content 只摘必要、逐字准确的原话，不将摘要冒充原文。每个实质事实对应可追溯 Evidence；如只有一条具体用户陈述就只保存它支持的内容。助手分析如确有必要单独标为 assistant_proposal/inference，不能把推测写入用户事件。AI 提议若必要另标 assistant_proposal，绝不归给用户。source.platform=chatgpt（按真实客户端调整），优先提供可获得的真实 conversation_id/message_id/source_uri；没有 ID 时提供具体可定位的 source_window（客户端、可核实观察时间、实际短句），不要用模糊“本轮对话”代替来源；无法可靠定位时暂缓。occurred_at 用带时区的真实陈述时间，缺消息时间可用可核实的当前观察时间并在 source_window 注明，区分事件日期，不能编造来源。缺可靠日期或来源则暂缓。
 6. 只在 vault_synced=true 时简短提示已同步，排队或失败如实说明。网络重试复用同一 capture_id 和完整载荷。缺权限不改写到 Memory 或 Activity。问起往事时给出当时原话、后续变化和仍未决定的部分，注明来源；检索不到就说明缺口。
 
 示例仅供判断，切勿写入。今天试了一次夜跑，很喜欢安静但担心影响睡眠 → ongoing。后来提到改到傍晚跑更舒服 → 核实为同一尝试后追加变化。夜跑有什么好处 → 跳过。今天试了夜跑，这段别记 → 跳过全部写入。
@@ -71,7 +71,7 @@ Use the connected Obsidian Context Bridge tools. This skill does not establish a
 
 Capture useful personal history while it is visible, without requiring a settled lifelong preference. Under the owner's existing authorization, a substantive exploration qualifies when it contains a concrete personal tension, options and reasons, a viewpoint shift, or an unresolved question useful for future continuation. A bare question or generic list of options does not qualify. Use an ongoing Episode for the user's unsettled position; never turn it into a confirmed decision. Attribute assistant suggestions separately. This rule also applies to ordinary career, investing, life, travel and creative discussions without a project.
 
-Use the existing fields as three levels, without copying entire chats:
+For durable Memory only, use the existing fields as three levels; Episode uses the snapshot and Evidence fields above. Never copy entire chats:
 - L2 `summary`: a compact conclusion or current exploration state, usually 50–200 Chinese characters when useful; preserve uncertainty and timing. Length is guidance, not a quota.
 - L1 `context`: preserve the relevant situation, user-stated reasons or emotions, discussion developments and viewpoint changes, current position, and unresolved questions/next verification. Use as much detail as the evidence warrants (up to the existing 4000-character limit), rather than a generic sentence saying that a discussion occurred. Distinguish the user's expressions, an assistant's suggestions and unknowns. Do not invent an emotional trajectory or reasoning that was never expressed.
 - L0 `source_refs` / `session_ref`: actual source paths with lines or accessible conversation references. Brief exact user quotes may be preserved inside context when covered by authorization and useful; mark them as quotes, never reconstructed wording. A link or opaque reference does not guarantee future access. If the original source cannot be opened, say so. Full transcripts, sensitive/third-party content and unrelated private documents remain outside routine authorization.
@@ -88,7 +88,7 @@ Apply this routing before the Activity rules below. Classify each claim by what 
 
 - Project progress, deliverables, implementation decisions and task status: `append_activity`.
 - Explicit personal decisions, stable preferences (including how the user wants to collaborate with AI), sustained goals: `capture_memory` with the corresponding type. A personal preference expressed while discussing a project remains personal.
-- A new, reusable conclusion reached in AI, career or life exploration: `capture_memory(type="exploration")`, with the actual speaker and evidence. Route unfinished explorations to Episode only; a bare question is insufficient. Considering an option is not a confirmed decision.
+- A new, durable reusable conclusion reached in AI, career or life exploration: `capture_memory(type="exploration")`, with the actual speaker and evidence. Route unfinished explorations to Episode only; a bare question is insufficient. Considering an option is not a confirmed decision.
 - Mixed project progress and a distinct personal conclusion: write the two different claims separately only if each qualifies. Do not copy the same summary into both stores.
 - Bare questions, generic brainstorming, or an existing conclusion with no new situation: no write. Do not manufacture a conclusion to satisfy a recording rule.
 
@@ -115,7 +115,7 @@ Capture triggers:
 - Actual lived experiences and tentative plans go to Episode with their true status. Do not promote plans to events.
 - A temporary state that will materially affect future collaboration: `working_state`, with a validity end when known. Do not invent an expiry date.
 
-Skip bare questions, casual chat, generic brainstorming, unchanged repeated views and full transcripts. Substantive unfinished explorations follow the situational rules above. Project decisions/progress continue through `append_activity`; do not duplicate project events as personal memory unless there is a distinct authorized personal conclusion.
+Skip bare questions, casual chat, generic brainstorming, unchanged repeated views and full transcripts. Substantive unfinished explorations follow the Episode rules above. Project decisions/progress continue through `append_activity`; do not duplicate project events as personal memory unless there is a distinct authorized personal conclusion.
 
 Before capture, recall the relevant stable topic and compare current evidence. Reuse topic slugs across clients. Exact repeated conclusions should reuse the original payload/ID or be skipped. For a changed viewpoint, use a new `memory_id` with `supersedes` referencing the existing current record of the same topic/type; immutable history is retained and `revision` is assigned by the server. If there are multiple heads or a revision conflict, inspect evidence and seek the user's clarification when necessary; never choose a viewpoint based solely on recency. Independent conclusions on the same broad topic should use narrower topic slugs when appropriate.
 
