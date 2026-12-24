@@ -1,4 +1,5 @@
 export interface ReadEnv {
+  XHS_DOCUMENT_DIR?: string;
   INSPIRATION_DIR?: string;
   WEBDAV_ROOT: string;
   ALLOWED_NOTES: string;

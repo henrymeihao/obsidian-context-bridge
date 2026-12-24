@@ -8,7 +8,8 @@ export const IDEA_PATH = '【灵感池ai版】.md';
 export function ideaPath(env: ReadEnv) {
   return env.INSPIRATION_DIR ? `${env.INSPIRATION_DIR}/${IDEA_PATH}` : IDEA_PATH;
 }
-const line = z.string().trim().min(1).regex(/^[^\p{Cc}\p{Zl}\p{Zp}<>]+$/u);
+// JSON Schema patterns lose the JS Unicode flag. Keep this check on the server.
+const line = z.string().trim().min(1).refine(value=>!/[\p{Cc}\p{Zl}\p{Zp}<>]/u.test(value));
 const schema = z.object({
   record_id: z.string().regex(/^[a-zA-Z0-9_-]{8,100}$/),
   title: line.max(120),

@@ -168,3 +168,11 @@ Only claim Obsidian write success when `vault_synced=true`. `pending_vault_sync`
 `views_updated=false` can coexist with a successfully mirrored event; generated summaries may lag. Read the activity API directly.
 
 If tools are missing or the scope is insufficient, report that recording did not succeed and request refresh/reconnection with the required scope. Continue independent work; do not reset credentials or substitute direct SQL/file writes. If available, read `Agent共享/最近动态.md` via `read_context` as a fallback. No permission to publish, message others, run a project manager or modify unrelated notes is implied.
+
+## Chat Archive 与 Episode 捕获
+
+- 只有客户端明确提供的消息才可进入 Chat Archive。必须保留角色、来源、会话标识、发生时间、原文和 `capture_boundary`；可见窗口不等于全部聊天，不能扫描或声称读取未提供的历史。
+- 需要写原始聊天时使用 `capture_chat_archive` 的独立 `context:write:chat-archive` scope；需要写经历时使用 `capture_episode` 的独立 `context:write:episodes` scope。两者不能互相替代。组合入口 `capture_experience` 可提交一个归档批次和零到多个 Episode。
+- 同一 `capture_id` 只用完全相同的内容重试；增量批次使用新 ID。Episode 更新提交完整快照和更高 revision，不提交未经支持的 delta。无意义聊天可以产生零 Episode。
+- Evidence 必须标明 `user_statement`、`assistant_proposal`、`inference` 等归属；不能把助手建议或推断写成用户事实。只有 `vault_synced=true` 才能报告 Vault 已写入，pending 状态要保留原 ID 等待重试。
+- 用 `recall_memory` 召回受时间/主题约束的 Episode 证据；需要完整 Episode 与原文时用 `recall_episodes`。两者都必须说明覆盖范围仅限已提交内容，不得补全未见聊天。

@@ -1,4 +1,6 @@
 // Isolated protocol integration: in-memory OAuth KV and synthetic WebDAV only.
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
@@ -175,7 +177,40 @@ test('fresh OAuth + PKCE + MCP read, scoped append and idempotent retry', async 
   assert.equal((await rpc(working,'tools/call',{name:'append_activity',arguments:event})).result.isError,true);
   env.WORKING_CONTEXT='disabled';
   assert.ok(!(await rpc(working,'tools/list',{})).result.tools.some(t=>t.name.endsWith('_working_context')));
-  activity.sql.close();
+  env.XHS_DOCUMENT_DIR='写作/账号探索';
+  const docsScope='context:write:xhs-documents';
+  const docWriter=await authorize('context:read '+docsScope);
+  const catalog=(await rpc(docWriter,'tools/list',{})).result.tools;
+  const ideaFields=catalog.find(tool=>tool.name==='capture_inspiration').inputSchema.properties;
+  for(const field of ['title','thought','source']) assert.doesNotMatch(ideaFields[field].pattern??'', /\\p\{/);
+  for(const name of ['list_writable_documents','append_document','update_document'])
+    assert.ok(catalog.some(tool=>tool.name===name),name);
+  const allowed=async client=>JSON.parse((await rpc(client,'tools/call',{name:'list_writable_documents',arguments:{}})).result.content[0].text);
+  assert.equal((await allowed(token)).can_write,false);
+  assert.equal((await allowed(docWriter)).documents.length,3);
+  let contents, version=0;
+  globalThis.fetch=async(url,init)=>{
+    assert.equal(decodeURIComponent(new URL(url).pathname),'/dav/fixture/写作/账号探索/【自媒体】AI选题池.md');
+    if(init.method==='PUT'){
+      if (init.headers[contents?'If-Match':'If-None-Match']!==(contents?String(version):'*'))
+        return new Response(null,{status:412});
+      contents=init.body;version++;
+      return new Response(null,{status:201});
+    }
+    return contents ? new Response(contents,{headers:{etag:String(version)}}) : new Response(null,{status:404});
+  };
+  const create={name:'append_document',arguments:{id:'xhs_topics',operation_id:'create-001',expected_etag:'*',content:'# 选题\n状态：候选\n'}};
+  for(const weak of [token,activityWriter,writer]){
+    assert.equal((await rpc(weak,'tools/call',create)).result.isError,true);
+  }
+  const write=async doc=>(await rpc(docWriter,'tools/call',doc)).result;
+  assert.equal(JSON.parse((await write(create)).content[0].text).vault_synced,true);
+  assert.equal(JSON.parse((await write(create)).content[0].text).status,'already_verified');
+  const change={name:'update_document',arguments:{id:'xhs_topics',operation_id:'update-001',expected_etag:'1',old_text:'状态：候选',new_text:'状态：暂缓'}};
+  assert.equal(JSON.parse((await write(change)).content[0].text).status,'verified');
+  assert.equal(contents,'# 选题\n状态：暂缓\n');
+  assert.equal((await write({...create,arguments:{...create.arguments,operation_id:'create-002'}})).isError,true);
+  assert.equal(version,2);
   const idea = {name:'capture_inspiration',arguments:{record_id:'sample_idea_01',title:'主题',thought:'初始想法',source:'测试',attribution:'user'}};
   const scope = 'context:append:inspiration';
   const discovery2 = await (await request('/.well-known/oauth-authorization-server')).json();
@@ -207,5 +242,52 @@ test('fresh OAuth + PKCE + MCP read, scoped append and idempotent retry', async 
   assert.equal(writes,2);
   assert.equal(pool.match(/^## /gm).length,1);
   assert.ok(pool.includes('初始想法') && pool.includes('补充'));
+  // Use the SDK transport with actual Worker OAuth grants and isolated storage.
+  globalThis.fetch=activity.fetcher;
+  const chatScope='context:write:chat-archive', epScope='context:write:episodes';
+  const source={platform:'chatgpt',client:'sdk',agent:'fixture',conversation_id:'sdk-conversation',source_window:'test',capture_boundary:'selected_messages'};
+  const message={message_id:'sdk_message',role:'user',occurred_at:'2026-01-01T00:00:00Z',content:'Synthetic pottery class'};
+  const archive={capture_id:'sdk_archive',source,messages:[message]};
+  const snapshot={capture_id:'cap_sdk_episode',revision:1,
+    evidence:[{evidence_id:'ev_sdk_test',source:{platform:source.platform,conversation_id:source.conversation_id,message_id:message.message_id},occurred_at:message.occurred_at,evidence_type:'user_statement',content:message.content,confidence:'explicit'}],
+    episode:{episode_id:'ep_sdk_test',title:message.content,period:{start:'2026-01-01',end:'2026-01-01'},status:'ongoing',tags:['pottery'],evidence_refs:['ev_sdk_test']}};
+  const combined={archive,episodes:[snapshot]};
+  const clientCheck=async(grant,check)=>{
+    const client=new Client({name:'ocb-release-test',version:'1.0.0'});
+    const transport=new StreamableHTTPClientTransport(new URL(origin+'/mcp'),{
+      requestInit:{headers:{authorization:'Bearer '+grant}},
+      fetch:async(url,init)=>{
+        assert.equal(String(url),origin+'/mcp');
+        return request('/mcp',init);
+      },
+    });
+    try {
+      await client.connect(transport);
+      const tools=(await client.listTools()).tools;
+      assert.ok(tools.some(t=>t.name==='recall_episodes'));
+      await check((name,args)=>client.callTool({name,arguments:args}));
+    } finally {await client.close();}
+  };
+  await clientCheck(token,async call=>{
+    for(const [name,args] of [['capture_chat_archive',archive],['capture_episode',snapshot],['capture_experience',combined]])
+      assert.equal((await call(name,args)).isError,true);
+  });
+  await clientCheck(await authorize('context:read '+chatScope),async call=>{
+    assert.equal((await call('capture_experience',combined)).isError,true);
+    assert.equal(activity.sql.prepare('SELECT count(*) n FROM chat_archive_captures').get().n,0);
+    assert.equal(JSON.parse((await call('capture_chat_archive',archive)).content[0].text).vault_synced,true);
+    assert.equal((await call('capture_episode',snapshot)).isError,true);
+  });
+  await clientCheck(await authorize('context:read '+epScope),async call=>{
+    assert.equal((await call('capture_chat_archive',archive)).isError,true);
+    assert.equal(JSON.parse((await call('capture_episode',snapshot)).content[0].text).vault_synced,true);
+  });
+  await clientCheck(await authorize('context:read '+chatScope+' '+epScope),async call=>{
+    const result=JSON.parse((await call('capture_experience',combined)).content[0].text);
+    assert.ok(result.archive.deduplicated && result.episodes[0].deduplicated);
+    const records=JSON.parse((await call('recall_episodes',{query:'Synthetic pottery',topic:'pottery'})).content[0].text);
+    assert.equal(records.matches[0].episode_id,'ep_sdk_test');
+  });
+  activity.sql.close();
  } finally {globalThis.fetch=originalFetch;}
 });

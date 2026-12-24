@@ -1,6 +1,6 @@
-# Personal Experience Capture v1 — schema pilot
+# Personal Experience Capture v1 — Chat Archive and Episode runtime
 
-This is a schema/rendering pilot, not a production capture endpoint. It deliberately does not change OAuth scopes, D1 tables, MCP tool registration, or scheduled sync.
+The schema pilot is now wired to an explicitly authorized runtime path. This implementation is still an isolated, not-yet-deployed change: it adds independent OAuth scopes, additive D1 tables, MCP tools and scheduled retry. It does not silently enable real automatic collection.
 
 ## Why a separate layer
 
@@ -35,14 +35,27 @@ A reference to a `user_statement` alone does **not** prove that the statement ex
 
 ## Capture contract and incremental boundary
 
-The v1 `captureExperienceSchema` accepts a **full Episode snapshot**:
+The low-level v1 `captureExperienceSchema` accepts a **full Episode snapshot**. The runtime adds `capture_chat_archive`, `capture_episode`, and the combined `capture_experience` entry:
+
+- `capture_chat_archive` requires `context:write:chat-archive` and a stable `capture_id`. The client must provide each selected message's `message_id`, `role`, exact content, occurrence time, and a source object containing platform, client, agent, conversation ID, source window and a truthful capture boundary (`selected_messages`, `visible_window`, or `conversation_export`).
+- The same `capture_id` and payload is idempotent. A changed payload with the same ID is rejected. An incremental batch uses a new `capture_id`; repeated message IDs are deduplicated by conversation/message ID and conflicting content is rejected.
+- `capture_episode` requires the separate `context:write:episodes` scope. It stores a complete Episode snapshot plus inline Evidence, allows a higher `revision` for a later full snapshot, and never treats a proposal or inference as a user fact.
+- `capture_experience` can include an archive batch and zero or more Episode submissions. A meaningless conversation may therefore produce zero Episodes; one supplied batch may produce multiple Episodes.
+- Vault writes are immutable Markdown files under `Agent共享/Chat Archive`, `Agent共享/Evidence` and `Agent共享/Episodes`. D1 keeps the durable queue, fingerprint and retry state. `vault_synced=true` is required before claiming the Vault write succeeded; background sync retries with the original IDs and payload.
+- `recall_episodes` returns complete supplied Evidence and paths with topic/time filtering. `recall_memory` also includes Episode evidence in its bounded lexical retrieval. Both report that only submitted messages/Episodes are known.
+
+The client boundary is deliberate: OCB receives only messages the authorized client sends. A visible window is not a permission to read all chats, and no server code discovers or imports unseen ChatGPT/Codex conversations.
+
+The schema-level snapshot contract remains:
 
 - Each capture contains 1–20 Evidence records. An Episode lists 1–20 unique Evidence IDs, including all decision support and confirmation IDs.
 - Every ID in `episode.evidence_refs` must resolve to an Evidence record included in the same capture.
 - Every decision reference and confirmation reference must also resolve within that capture.
 - A later capture that adds Evidence must resend the complete Episode snapshot and all Evidence required by its references.
 
-This is intentionally not an incremental update API. A delta such as `new_evidence[] + episode_update.add_evidence_refs[]` cannot be safely validated or merged by this pilot because it has no persistence layer or prior Episode state. A future separately versioned contract may introduce:
+Episode revisions are full snapshots rather than deltas. A delta such as `new_evidence[] + episode_update.add_evidence_refs[]` is not merged. Submit a new `capture_id`, a higher `revision`, and all Evidence required by the complete snapshot. Archive increments are separate message batches and do not overwrite earlier messages.
+
+The old delta proposal is retained only as historical rationale:
 
 ```text
 Capture
@@ -56,7 +69,7 @@ Capture
         └── new_decisions[]
 ```
 
-No merge semantics, Episode history, or idempotent persistence are implemented here.
+The runtime now has idempotent persistence and revision history, but still does not infer missing messages or automatically merge narrative fields.
 
 ## Manual pilot
 
@@ -129,17 +142,13 @@ Give a clean Agent only the rendered Evidence and Episode Markdown:
 | Decision safety | A confirmed decision has a separate user-confirmation Evidence and has passed semantic review |
 | Temporal integrity | Invalid dates and reversed periods are rejected |
 | Referential integrity | Every Episode Evidence reference resolves within the full snapshot |
-| Snapshot boundary | Later captures resend the complete Episode snapshot; deltas are explicitly out of scope |
+| Snapshot boundary | Later Episode revisions resend the complete snapshot; archive increments use new capture IDs |
 | Markdown isolation | Untrusted source and narrative text cannot escape its generated fence |
 | Path stability | Directory dates come from validated time fields, not arbitrary ID positions |
-| No over-collection | Ordinary technical Q&A does not need an Episode; full chats are not copied by default |
+| No over-collection | Ordinary technical Q&A can be archived only when explicitly supplied; it may produce zero Episodes |
 
-## Explicit non-goals for this pilot
+## Remaining boundaries before deployment
 
-- No MCP `capture_experience` tool yet.
-- No D1 persistence, deduplication, update/merge policy or retry queue yet.
-- No automatic discovery or import of unseen conversations.
-- No changes to existing Memory, Activity, Recall or OAuth grants.
-- No Episode version history or incremental patch application.
-
-The next implementation step should be a separately authorized write path with immutable Evidence records, versioned Episode updates, idempotent capture IDs, D1-backed retry state, and verified WebDAV writes. Do not deploy this schema-only pilot as an enabled capture feature.
+- The implementation accepts agent/client-normalized Episodes; it does not contain an LLM extractor and cannot prove semantic entailment beyond the Evidence schema. A client may submit zero Episodes when a conversation is not meaningful.
+- Real-client capture UX and consent copy must be reviewed before enabling the scopes. Do not grant the new scopes to clients that cannot show the selected-message boundary.
+- Deployment must apply `migrations/0007_chat_archive_episode.sql`, retain the 0.9.0 document configuration, run the isolated tests, then enable the scopes deliberately. Rollback is to stop advertising the new scopes and scheduled sync; preserve tables and files for review rather than deleting private evidence.

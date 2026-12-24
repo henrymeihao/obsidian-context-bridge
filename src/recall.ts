@@ -3,6 +3,8 @@ import { memoryDB, memoryTypes, publicMemory, renderMemory, type MemoryRow } fro
 import { activityPath, renderEvent } from './activity.js';
 import { indexStatus, sourceReference, type SearchEnv } from './search.js';
 import {ReadFailure,type ReadStage} from './read-diagnostics.js';
+import { episodeRecordPath } from './chat-archive.js';
+import type { Episode } from './experience.js';
 
 export const recallSchema=z.object({query:z.string().trim().min(1).max(500),focus:z.array(z.string().trim().min(2).max(80)).min(1).max(8).optional().describe('Optional literal topic/entity alternatives. At least one must occur in source text or title before candidate limiting. Preserve user entities; not a semantic rewrite. Omit for broad discovery; no matches means unknown coverage.'),topics:z.array(z.string().regex(/^[a-z0-9][a-z0-9_-]{1,79}$/)).max(12).optional(),types:z.array(memoryTypes).max(6).optional(),
   from:z.string().datetime({offset:true}).optional(),to:z.string().datetime({offset:true}).optional(),
@@ -58,6 +60,14 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
     AND (?='[]' OR a.project IN (SELECT value FROM json_each(?))) ${current?`AND a.occurred_at<=? AND NOT EXISTS (SELECT 1 FROM shared_activity c WHERE c.vault=a.vault AND json_extract(c.payload,'$.supersedes')=a.event_id AND c.occurred_at<=?)${execution.taskHistory?'':` AND NOT EXISTS (SELECT 1 FROM shared_activity n WHERE n.vault=a.vault AND n.project=a.project AND n.task_id=a.task_id AND n.occurred_at<=? AND json_extract(n.payload,'$.evidence') IN ('user_statement','observed_action') AND (n.occurred_at>a.occurred_at OR (n.occurred_at=a.occurred_at AND n.event_id>a.event_id)))`}`:''}
     ${focus("json_extract(a.payload,'$.summary')||' '||json_extract(a.payload,'$.details')","a.project||' '||json_extract(a.payload,'$.task_name')||' '||json_extract(a.payload,'$.project_name')||' '||COALESCE(json_extract(a.payload,'$.aliases'),'')")} AND lexical>0 ORDER BY lexical DESC,a.event_id LIMIT ${cap}`).bind(JSON.stringify(tokens),env.WEBDAV_ROOT,from,to,JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),...(current?execution.taskHistory?[at,at]:[at,at,at]:[]),...focusParams).all<{payload:string;event_id:string;occurred_at:string;recorded_at:string;vault_synced:number;project:string;task_id:string}>();
   mark('activity_sql',activity.results.length);
+  stage='episode_sql';
+  const episodeTerms=[o.query,...(o.wordings||[])].map(term=>term.normalize('NFKC').toLowerCase());
+  const episodeFrom=from ? from.slice(0,10) : '', episodeTo=to==='9999' ? '9999-12-31' : to.slice(0,10);
+  const episode= o.types?.length ? {results:[]} : await db.prepare(`SELECT e.* FROM episode_records e WHERE e.vault=? AND e.period_end>=? AND e.period_start<=?
+    AND (?='[]' OR EXISTS(SELECT 1 FROM json_each(?) WHERE instr(lower(e.tags),lower(value))>0))
+    AND EXISTS(SELECT 1 FROM json_each(?) WHERE instr(lower(e.payload),value)>0 OR instr(lower(e.tags),value)>0)
+    ${current?`AND NOT EXISTS (SELECT 1 FROM episode_records newer WHERE newer.vault=e.vault AND newer.episode_id=e.episode_id AND newer.revision>e.revision)`:''}
+    ORDER BY e.period_start DESC,e.episode_id,e.revision DESC LIMIT ${cap}`).bind(env.WEBDAV_ROOT,episodeFrom,episodeTo,JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),JSON.stringify(episodeTerms)).all<{episode_id:string;revision:number;capture_id:string;payload:string;evidence_payload:string;period_start:string;period_end:string;recorded_at:string;vault_synced:number}>();
   stage='freshness_sql';
   const freshness=await indexStatus(env),root=freshness.root;
   mark('freshness_sql',2);
@@ -90,7 +100,7 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
    cache.set(key,tracked);return tracked;
   };
   const notes = execution.recordsOnly||root!==env.WEBDAV_ROOT || o.types?.length ? {results:[]} : await readNotes();
-  execution.onCandidates?.([...memory.results.slice(0,candidateLimit).map(r=>publicMemory(r).path),...activity.results.slice(0,candidateLimit).map(r=>activityPath(r.event_id)),...notes.results.slice(0,candidateLimit).map(r=>r.path)]);
+  execution.onCandidates?.([...memory.results.slice(0,candidateLimit).map(r=>publicMemory(r).path),...activity.results.slice(0,candidateLimit).map(r=>activityPath(r.event_id)),...episode.results.slice(0,candidateLimit).map(r=>episodeRecordPath(JSON.parse(r.payload) as Episode,r.revision)),...notes.results.slice(0,candidateLimit).map(r=>r.path)]);
   mark(noteReused?'notes_reused':'notes_sql',notes.results.length);
   // A record quoting the whole question sentence holds a saved prompt. The quoted copy is not
   // evidence; the record is ranked on the rest of its text. A record that answers the quoted
@@ -126,6 +136,13 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
     const lines=renderEvent(v,r.recorded_at).split('\n'),line=lines.indexOf('## 进展')+3;
     rankingText.push(title+' '+v.summary+' '+v.details);
     hits.push({kind:'activity',id:r.event_id,topic:r.project,type:'activity',summary:v.summary,score,source:sourceReference(activityPath(r.event_id),line,line),occurred_at:r.occurred_at,recorded_at:r.recorded_at,evidence:v.evidence,stance:v.status,vault_synced:!!r.vault_synced,indexed_at:null,conflict:false,source_refs:v.sources});}
+  for(const r of episode.results.slice(0,candidateLimit)){
+    const v=JSON.parse(r.payload) as Episode, title=v.title+' '+v.context+' '+v.tags.join(' '), base=scoreText(v.title+' '+v.context+' '+v.events.join(' ')+' '+v.thoughts.join(' ')+' '+v.changes.join(' '),title);
+    if(!base)continue;
+    const path=episodeRecordPath(v,r.revision);
+    rankingText.push(title);
+    hits.push({kind:'episode',id:`${v.episode_id}:r${r.revision}`,topic:v.tags[0]||'episode',type:'episode',summary:v.title,score:base,source:sourceReference(path,1,1),occurred_at:r.period_start+'T00:00:00.000Z',recorded_at:r.recorded_at,evidence:'derived',stance:v.status,vault_synced:!!r.vault_synced,indexed_at:null,conflict:false,source_refs:(JSON.parse(r.evidence_payload) as Array<{evidence_id:string}>).map(item=>item.evidence_id),revision:r.revision,context:v.context});
+  }
   const noteHeads=notes.results.map(n=>normalizeRecallText(n.path));
   const titleGrams=terms.grams.map(term=>({term,weight:100/(1+noteHeads.filter(head=>head.includes(term)).length)}));
   for(const [i,n] of notes.results.slice(0,candidateLimit).entries()){

@@ -26,6 +26,7 @@ export const evidenceSchema = z.object({
   source: z.object({
     platform: slug,
     agent: line(80).optional(),
+    message_id: line(120).optional(),
     conversation_id: line(200).optional(),
     message_range: line(200).optional(),
     source_uri: z.string().url().max(2000).optional(),
@@ -164,6 +165,7 @@ export function renderEvidence(evidence: Evidence, capturedAt: string) {
     'id: ' + yaml(evidence.evidence_id),
     'platform: ' + yaml(source.platform),
     'agent: ' + yaml(source.agent || ''),
+    'message_id: ' + yaml(source.message_id || ''),
     'conversation_id: ' + yaml(source.conversation_id || ''),
     'message_range: ' + yaml(source.message_range || ''),
     'source_uri: ' + yaml(source.source_uri || ''),
