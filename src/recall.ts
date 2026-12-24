@@ -61,7 +61,7 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
     ${focus("json_extract(a.payload,'$.summary')||' '||json_extract(a.payload,'$.details')","a.project||' '||json_extract(a.payload,'$.task_name')||' '||json_extract(a.payload,'$.project_name')||' '||COALESCE(json_extract(a.payload,'$.aliases'),'')")} AND lexical>0 ORDER BY lexical DESC,a.event_id LIMIT ${cap}`).bind(JSON.stringify(tokens),env.WEBDAV_ROOT,from,to,JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),...(current?execution.taskHistory?[at,at]:[at,at,at]:[]),...focusParams).all<{payload:string;event_id:string;occurred_at:string;recorded_at:string;vault_synced:number;project:string;task_id:string}>();
   mark('activity_sql',activity.results.length);
   stage='episode_sql';
-  const episodeTerms=[o.query,...(o.wordings||[])].map(term=>term.normalize('NFKC').toLowerCase());
+  const episodeTerms=[...new Set([o.query,...(o.wordings||[])].flatMap(term=>[term.toLowerCase(),term.normalize('NFKC').toLowerCase()]))];
   const episodeFrom=from ? from.slice(0,10) : '', episodeTo=to==='9999' ? '9999-12-31' : to.slice(0,10);
   const episodeBody="e.payload||' '||COALESCE((SELECT group_concat(json_extract(ev.value,'$.content'),' ') FROM json_each(e.evidence_payload) ev),'')";
   const episode= o.types?.length ? {results:[]} : await db.prepare(`SELECT e.* FROM episode_records e WHERE e.vault=? AND e.period_end>=? AND e.period_start<=?
