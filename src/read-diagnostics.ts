@@ -1,4 +1,4 @@
-export type ReadStage = 'operation' | 'serialization' | 'recall_prepare' | 'memory_sql' | 'activity_sql'
+export type ReadStage = 'operation' | 'serialization' | 'recall_prepare' | 'memory_sql' | 'activity_sql' | 'episode_sql'
  | 'freshness_sql' | 'notes_sql' | 'heads_sql' | 'score_candidates' | 'excerpt_sql' | 'view_conflicts_sql'
  | 'response_assembly' | 'project_catalog_sql' | 'filename_sql';
 

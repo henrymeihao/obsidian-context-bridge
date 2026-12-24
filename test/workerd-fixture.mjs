@@ -5,7 +5,8 @@ import {build} from 'esbuild';
 import {Miniflare,convertV4MiniflareOptions} from 'miniflare';
 
 // The existing filename integration harness, shared by the reliability scenarios.
-export async function workerdFixture(outboundService,{persistPath,workingContext=false}={}) {
+export async function workerdFixture(outboundService,{persistPath,workingContext=false,scopes}={}) {
+  const scopeExpression=scopes?JSON.stringify(scopes):(workingContext?JSON.stringify(['context:read','context:write:working']):'undefined');
   const {outputFiles}=await build({stdin:{contents:`
     import worker,{createMcpServer} from ${JSON.stringify(process.env.OCB_TEST_BUNDLE||'./src/index.ts')};
     import {captureMemory,MEMORY_SCOPE} from './src/memory.ts';
@@ -33,7 +34,7 @@ export async function workerdFixture(outboundService,{persistPath,workingContext
       }
       if(path==='/capture')return Response.json(await captureMemory(env,await request.json(),[MEMORY_SCOPE]));
       if(path==='/activity')return Response.json(await appendActivity(env,await request.json()));
-      const server=createMcpServer(env,${workingContext?"['context:read','context:write:working']":"undefined"});
+      const server=createMcpServer(env,${scopeExpression});
       const transport=new WebStandardStreamableHTTPServerTransport({sessionIdGenerator:undefined,enableJsonResponse:true});
       await server.connect(transport);return transport.handleRequest(request);
     }};`,resolveDir:fileURLToPath(new URL('..',import.meta.url))},bundle:true,format:'esm',platform:'browser',external:['cloudflare:*','node:*'],write:false});

@@ -1,5 +1,25 @@
 # 最短部署指南
 
+## Chat Archive / Episode 0.10.0（本次隔离实现，未自动启用）
+
+先在目标 D1 执行 `migrations/0007_chat_archive_episode.sql`，并保留 0.9.0 的 `XHS_DOCUMENT_DIR`、`INSPIRATION_DIR`、SEARCH_DB、KV 和现有 OAuth 配置。新接口只在 `ACCESS_MODE=vault` 下出现，分别使用独立的 `context:write:chat-archive` 与 `context:write:episodes` scope；没有这些 scope 的客户端只能继续使用既有读/写工具。不要把新 scope 追加到旧 token，需由客户端重新授权。
+
+`capture_chat_archive` 只接收客户端明确提交的消息，要求稳定 `capture_id`、角色、原文、来源、发生时间和 `capture_boundary`。同一 ID 只能用同一内容重试；增量批次使用新 ID，冲突消息拒绝。`capture_episode`/`capture_experience` 保存完整快照和证据回链；无意义对话可以是零 Episode。写入先入 D1 幂等队列，再用不可变 Markdown 文件验证 WebDAV；只有 `vault_synced=true` 才算 Vault 成功。不得从服务端扫描或假装读取未提供的聊天。
+
+发布时先确认目标环境已有 0.9.0 的文档表，并核对 0007 的三张新表是否为空或尚未创建。若已有试点数据，先评估旧指纹和文件路径的转换，不得直接重放。空库或首次上线先执行 0007 再切换 Worker，旧 Worker 可以保留新增表。跨批次按同一会话内消息 ID 核对平台、角色、标准化时间和原文，窗口与批次信息保存在各自的批次记录中。归档目录和文件名使用可读前缀和完整 ID 的 SHA-256 摘要。
+
+新 Episode 修订号必须大于该条记录的最高修订号，允许跳号。历史重试沿用原 capture_id 和快照。recall_episodes 的 query 为必需的字面检索词，topic 为独立的完整标签过滤条件。通过 context_index_status 查看 chat_archive_last_error 和 episode_last_error，后台失败会显示 background_retry 和时间，对应队列恢复后清除。
+
+真实客户端验收需在已部署候选版本的环境中完成。先用旧只读授权验证写入被拒绝，再分别授权两种写入权限，检查单权限不会跨写。双权限仅提交合成样本，确认重复窗口无重复文件、查询过滤正确、Vault 已回读。记录客户端和授权范围，不记录密钥、令牌或对话原文。
+
+上线前运行 `npm run check && npm test`，并用合成对话验证重复提交、增量、WebDAV 失败恢复、越权、零 Episode、角色归属、`recall_memory`/`recall_episodes` 的时间主题召回和 busy 错误。回滚时停止暴露新 scope、关闭新 scheduled sync 并保留表/文件；不要直接删除 Chat Archive/Episode 或回写旧 Memory/Activity。
+
+## 0.9.0 升级（可选）
+
+先对已有 SEARCH_DB 执行 `migrations/0006_documents.sql`。只在私有配置 `vars.XHS_DOCUMENT_DIR` 填写 Vault 下已存在的账号目录。仅 vault 模式启用。保留原有绑定和 INSPIRATION_DIR。客户端重新授权 `context:write:xhs-documents` 才能写。若需更换目录，先撤销原有授权。撤掉变量即可停用全部新接口。
+
+`list_writable_documents` 返回服务端指定的三个固定文件及本次授权状态。`append_document` 首次用 `expected_etag="*"` 仅创建缺失文件，否则使用 `read_context` 最新版本。`update_document` 必须唯一精确匹配局部文本。禁止传路径。每个操作使用独立 operation_id，超时复用原载荷，冲突重读。WebDAV 必须支持 If-Match 和 If-None-Match。D1 document_operations 中 backup 是写前原文，按 vault、path、created_at 查找，恢复前先核对当前版本。已验证操作仅保留 30 天正文备份，保留幂等记录。写入结果以实时回读为准。
+
 从 V2 升级 V3 请先看 [V3 增量迁移、独立授权和端到端验收](docs/v3-memory.md)。已有部署不应重新初始化索引或替换 D1/KV；个人记忆写入另需 `context:write:memory`。
 
 以下命令在项目目录执行。示例使用 `npx` / `npm`；Windows PowerShell 若遇到脚本执行策略限制，使用 `npx.cmd` / `npm.cmd`。不要把密码或生成的管理员密钥发到聊天、截图或提交到仓库。

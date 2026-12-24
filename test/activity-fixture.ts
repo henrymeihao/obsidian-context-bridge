@@ -5,7 +5,17 @@ export function fixture() {
   const sql=new DatabaseSync(':memory:');
   sql.exec(readFileSync(new URL('../schema.sql',import.meta.url),'utf8'));
   sql.exec(readFileSync(new URL('../migrations/0001_shared_activity.sql',import.meta.url),'utf8'));
-  const db={prepare(query:string){let args:any[]=[];const self={bind(...values:any[]){args=values;return self;},async run(){sql.prepare(query).run(...args);return {success:true};},async first(column?:string){const row=sql.prepare(query).get(...args) as any;return column?row?.[column]??null:row??null;},async all(){return {results:sql.prepare(query).all(...args),success:true};}};return self;}};
+  const db={
+    async batch(statements: {run():Promise<unknown>}[]) {
+      sql.exec('BEGIN');
+      try {
+        const results=[];
+        for(const statement of statements) results.push(await statement.run());
+        sql.exec('COMMIT');
+        return results;
+      } catch(error) { sql.exec('ROLLBACK'); throw error; }
+    },
+    prepare(query:string){let args:any[]=[];const self={bind(...values:any[]){args=values;return self;},async run(){const {changes}=sql.prepare(query).run(...args);return {success:true,meta:{changes}};},async first(column?:string){const row=sql.prepare(query).get(...args) as any;return column?row?.[column]??null:row??null;},async all(){return {results:sql.prepare(query).all(...args),success:true};}};return self;}};
   const env={ACCESS_MODE:'vault',WEBDAV_ROOT:'fixture',ALLOWED_NOTES:'',WEBDAV_USERNAME:'fixture',WEBDAV_PASSWORD:'fixture',SEARCH_DB:db as unknown as D1Database};
   const files=new Map<string,{text:string;version:number}>();let fail=false,puts=0;
   const fetcher=(async (url:any,init:RequestInit={})=>{

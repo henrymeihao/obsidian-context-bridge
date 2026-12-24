@@ -64,6 +64,8 @@ export async function indexStatus(env: SearchEnv) {
   ]);
   const values = Object.fromEntries(meta.results.map(r => [r.key, r.value]));
   return { ...counts, observedAt: new Date().toISOString(), root: values.root, lastFullScanAt: values.last_full_scan_at || null,
+    chat_archive_last_error: JSON.parse(values['chat_archive_last_error:'+env.WEBDAV_ROOT] || 'null'),
+    episode_last_error: JSON.parse(values['episode_last_error:'+env.WEBDAV_ROOT] || 'null'),
     diagnostic: values.sync_diagnostic || null,
     initialSource: values.initial_source || null, sync: values.sync_state ? JSON.parse(values.sync_state) : null };
 }
