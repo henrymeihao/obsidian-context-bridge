@@ -47,3 +47,8 @@
 新会话验收见 [V3 文档](../docs/v3-memory.md#双客户端端到端验收)。
 
 Phase 4A 更新增加“先分流、再记录”：项目进展写 Activity，已授权的普通个人长期结论主动写 Memory，无新结论或重复则不写。更新时保留现有个人正文，在 Activity 规则前合并 `Route before recording`；同步更新 description，保留已有图标、产品范围和自动选择配置。不要通过重新导入精简 ZIP 丢失原有附属文件。Skill 不能保证客户端必然自动调用；授权必须能被新会话取得。行为轨迹、跨语言召回指标、合并候选位置及发布边界见 [Phase 4A 报告](../docs/v3-phase4a.md)。
+
+
+## 0.11.1 主动 Episode（各客户端独立授权）
+
+将相应模板的主动 Episode 规则合并到实际已安装的所有同名 Skill 或本地规则副本，保留原有定制，避免旧 Memory 路由冲突。更新后重开会话，查看工具列表与独立授权：context:read、context:write:episodes；不要把一个客户端的授权复制给另一个。Chat Archive 独立 opt-in 和 context:write:chat-archive，不默认归档。Antigravity 需要核对其实际配置而非假设 Gemini 模板自动安装。自然触发验收见 [主动记忆](../docs/proactive-episode.md)。

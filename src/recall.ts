@@ -63,11 +63,13 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
   stage='episode_sql';
   const episodeTerms=[o.query,...(o.wordings||[])].map(term=>term.normalize('NFKC').toLowerCase());
   const episodeFrom=from ? from.slice(0,10) : '', episodeTo=to==='9999' ? '9999-12-31' : to.slice(0,10);
+  const episodeBody="e.payload||' '||COALESCE((SELECT group_concat(json_extract(ev.value,'$.content'),' ') FROM json_each(e.evidence_payload) ev),'')";
   const episode= o.types?.length ? {results:[]} : await db.prepare(`SELECT e.* FROM episode_records e WHERE e.vault=? AND e.period_end>=? AND e.period_start<=?
     AND (?='[]' OR EXISTS(SELECT 1 FROM json_each(?) WHERE instr(lower(e.tags),lower(value))>0))
-    AND EXISTS(SELECT 1 FROM json_each(?) WHERE instr(lower(e.payload),value)>0 OR instr(lower(e.tags),value)>0)
+    AND EXISTS(SELECT 1 FROM json_each(?) term WHERE instr(lower(e.payload),term.value)>0 OR instr(lower(e.tags),term.value)>0 OR EXISTS (SELECT 1 FROM json_each(e.evidence_payload) ev WHERE instr(lower(json_extract(ev.value,'$.content')),term.value)>0))
+    ${focus(episodeBody,"json_extract(e.payload,'$.title')")}
     ${current?`AND NOT EXISTS (SELECT 1 FROM episode_records newer WHERE newer.vault=e.vault AND newer.episode_id=e.episode_id AND newer.revision>e.revision)`:''}
-    ORDER BY e.period_start DESC,e.episode_id,e.revision DESC LIMIT ${cap}`).bind(env.WEBDAV_ROOT,episodeFrom,episodeTo,JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),JSON.stringify(episodeTerms)).all<{episode_id:string;revision:number;capture_id:string;payload:string;evidence_payload:string;period_start:string;period_end:string;recorded_at:string;vault_synced:number}>();
+    ORDER BY e.period_start DESC,e.episode_id,e.revision DESC LIMIT ${cap}`).bind(env.WEBDAV_ROOT,episodeFrom,episodeTo,JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),JSON.stringify(episodeTerms),...focusParams).all<{episode_id:string;revision:number;capture_id:string;payload:string;evidence_payload:string;period_start:string;period_end:string;recorded_at:string;vault_synced:number}>();
   stage='freshness_sql';
   const freshness=await indexStatus(env),root=freshness.root;
   mark('freshness_sql',2);
@@ -137,11 +139,13 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
     rankingText.push(title+' '+v.summary+' '+v.details);
     hits.push({kind:'activity',id:r.event_id,topic:r.project,type:'activity',summary:v.summary,score,source:sourceReference(activityPath(r.event_id),line,line),occurred_at:r.occurred_at,recorded_at:r.recorded_at,evidence:v.evidence,stance:v.status,vault_synced:!!r.vault_synced,indexed_at:null,conflict:false,source_refs:v.sources});}
   for(const r of episode.results.slice(0,candidateLimit)){
-    const v=JSON.parse(r.payload) as Episode, title=v.title+' '+v.context+' '+v.tags.join(' '), base=scoreText(v.title+' '+v.context+' '+v.events.join(' ')+' '+v.thoughts.join(' ')+' '+v.changes.join(' '),title);
+    const v=JSON.parse(r.payload) as Episode, title=v.title+' '+v.context+' '+v.tags.join(' '), evidence=JSON.parse(r.evidence_payload) as Array<{evidence_id:string;content:string}>;
+    const body=[v.title,v.context,...v.events,...v.thoughts,...v.emotions,...v.open_questions,...v.changes,...v.decisions.map(d=>d.text),...evidence.map(item=>item.content)].join(' ');
+    const base=scoreText(body,title);
     if(!base)continue;
     const path=episodeRecordPath(v,r.revision);
-    rankingText.push(title);
-    hits.push({kind:'episode',id:`${v.episode_id}:r${r.revision}`,topic:v.tags[0]||'episode',type:'episode',summary:v.title,score:base,source:sourceReference(path,1,1),occurred_at:r.period_start+'T00:00:00.000Z',recorded_at:r.recorded_at,evidence:'derived',stance:v.status,vault_synced:!!r.vault_synced,indexed_at:null,conflict:false,source_refs:(JSON.parse(r.evidence_payload) as Array<{evidence_id:string}>).map(item=>item.evidence_id),revision:r.revision,context:v.context});
+    rankingText.push(title+' '+body);
+    hits.push({kind:'episode',id:`${v.episode_id}:r${r.revision}`,topic:v.tags[0]||'episode',type:'episode',summary:v.title,score:base,source:sourceReference(path,1,1),occurred_at:r.period_start+'T00:00:00.000Z',recorded_at:r.recorded_at,evidence:'derived',stance:v.status,vault_synced:!!r.vault_synced,indexed_at:null,conflict:false,source_refs:evidence.map(item=>item.evidence_id),revision:r.revision,context:v.context});
   }
   const noteHeads=notes.results.map(n=>normalizeRecallText(n.path));
   const titleGrams=terms.grams.map(term=>({term,weight:100/(1+noteHeads.filter(head=>head.includes(term)).length)}));
@@ -164,7 +168,7 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
   const seen=new Set<string>();
   // Capture already deduplicates identical personal evidence. Distinct immutable memories
   // may share a summary while retaining different situations or revisions.
-  const unique=hits.filter(h=>{const key=JSON.stringify(h.kind==='memory'?[h.kind,h.id]:[h.kind,h.topic,h.summary]);if(seen.has(key))return false;seen.add(key);return true;});
+  const unique=hits.filter(h=>{const key=JSON.stringify((h.kind==='memory'||h.kind==='episode')?[h.kind,h.id]:[h.kind,h.topic,h.summary]);if(seen.has(key))return false;seen.add(key);return true;});
   mark('sort_dedup',unique.length);
   // Why questions need nearby rationale; fact lookups retain whole-document candidate ranking.
   const explanation=/为什么|为何|理由|原因|\bwhy\b/i.test(o.query);
@@ -212,12 +216,12 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
   mark('view_conflicts_sql',viewConflicts.results.length);
   stage='response_assembly';
   const stale=!freshness.lastFullScanAt||Date.now()-Date.parse(freshness.lastFullScanAt)>15*60000||!freshness.sync?.complete;
-  const truncation=[...(sourceChanged?['excerpt_unavailable']:[]),...(allTokens.length>tokens.length?['query_terms']:[]),...([['memory',memory.results.length],['activity',activity.results.length],['notes',notes.results.length]] as const).filter(([,count])=>count===cap).map(([store])=>store)];
+  const truncation=[...(sourceChanged?['excerpt_unavailable']:[]),...(allTokens.length>tokens.length?['query_terms']:[]),...([['memory',memory.results.length],['activity',activity.results.length],['episode',episode.results.length],['notes',notes.results.length]] as const).filter(([,count])=>count===cap).map(([store])=>store)];
   const matches=execution.retainCandidates?selected:selected.slice(0,o.limit);
   return {query:o.query,...(o.focus?{focus:o.focus}:{}),mode:o.mode,detail:o.detail,as_of:at,matches,insufficient_evidence:matches.length===0,
     conflicts:unique.some(h=>h.conflict),view_conflicts:viewConflicts.results,truncation,candidate_truncated:truncation.length>0,
     freshness:{notes: freshness,notes_stale:stale,notes_root_matches:root===env.WEBDAV_ROOT,memory_activity:'Live D1 submitted records; independent of note index. Pending vault files are not live citations.'},
-    coverage:'Only submitted memories/activities and indexed permitted Markdown. Unseen chats are not collected. No match is insufficient evidence, not proof of no history. Types filters select personal-memory types; topics filter stable Memory topics, Activity projects and note text/path. Notes are unclassified evidence, never automatically current facts.',
+    coverage:'Only submitted memories/activities/Episodes with supplied evidence and indexed permitted Markdown. Unseen chats are not collected. No match is insufficient evidence, not proof of no history. Types filters select personal-memory types; topics filter stable Memory topics, Activity projects and note text/path. Notes are unclassified evidence, never automatically current facts.',
     instruction:'Attribute proposals/inferences. Conflicting heads require clarification, not silent selection. Verify indexed or edited sources with read_context; pending vault files may not exist. Timeline preserves superseded evidence. Lexical matching has limited paraphrase coverage.'};
   }catch(error){throw error instanceof ReadFailure?error:new ReadFailure(stage,error);}
 }

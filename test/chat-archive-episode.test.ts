@@ -137,6 +137,9 @@ test('MCP tools expose the authorized end-to-end capture and recall path', async
   assert.equal((await f.tool('recall_episodes',{query:'陶艺课',topic:'other'})).matches.length,0);
   const recalled = await f.tool('recall_episodes', { query: '陶艺课', topic: 'pottery', limit: 5 });
   assert.equal(recalled.matches[0].episode_id, episode.episode_id);
+  const evidenceOnly=await f.tool('recall_episodes',{query:'我还没有决定，只是想先比较信息',topic:'pottery'});
+  assert.equal(evidenceOnly.matches[0].episode_id,episode.episode_id);
+  assert.equal(evidenceOnly.candidate_truncated,false);
   } finally { await f.dispose(); }
 });
 
@@ -179,6 +182,30 @@ test('literal episode query is mandatory and topic independently filters tags', 
   assert.equal(await count('不相干','pottery'),0);
   assert.equal(await count('DECISION'),1);
   assert.equal(await count('%'),0);
+});
+
+test('Episode Recall finds Evidence-only literal content without matching source metadata or mixing topic filters', async () => {
+  const f=fixture();
+  await captureEpisode(f.env,{capture_id:'cap_evidence_lookup',episode,evidence},scopes,f.fetcher);
+  const query='我还没有决定，只是想先比较信息';
+  const found=await recallEpisodes(f.env,{query,topic:'pottery'});
+  assert.equal(found.matches.length,1);
+  assert.equal(found.matches[0].evidence[2].content,messages[2].content);
+  assert.equal(found.candidate_truncated,false);
+  assert.equal((await recallEpisodes(f.env,{query,topic:'other'})).matches.length,0);
+  assert.equal((await recallEpisodes(f.env,{query:source.conversation_id})).matches.length,0);
+  const matches=await recallMemory(f.env,{query,limit:10});
+  assert.ok(matches.matches.some(hit=>hit.kind==='episode'&&hit.id===episode.episode_id+':r1'));
+  const focused=await recallMemory(f.env,{query,focus:['完全无关的对象'],limit:10});
+  assert.ok(!focused.matches.some(hit=>hit.kind==='episode'));
+  const focusedEvidence=await recallMemory(f.env,{query,focus:['只是想先比较信息'],limit:10});
+  assert.ok(focusedEvidence.matches.some(hit=>hit.kind==='episode'));
+  await captureEpisode(f.env,{capture_id:'cap_evidence_lookup_r2',revision:2,episode,evidence},scopes,f.fetcher);
+  const page=await recallEpisodes(f.env,{query,mode:'timeline',limit:1});
+  assert.equal(page.matches[0].revision,2);
+  assert.equal(page.candidate_truncated,true);
+  const history=await recallMemory(f.env,{query,mode:'timeline',limit:10});
+  assert.deepEqual(history.matches.filter(hit=>hit.kind==='episode').map(hit=>hit.revision).sort(),[1,2]);
 });
 
 test('revision order is monotonic, historical retries and shared Evidence stay immutable',async()=>{
