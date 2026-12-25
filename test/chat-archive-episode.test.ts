@@ -9,6 +9,7 @@ import {
   captureExperience,
   recallEpisodes,
   syncChatArchive,
+  syncEpisodes,
 } from '../src/chat-archive.js';
 import { recallMemory } from '../src/recall.js';
 // @ts-expect-error The existing workerd test fixture is intentionally JavaScript.
@@ -223,6 +224,39 @@ test('revision order is monotonic, historical retries and shared Evidence stay i
   assert.equal(f.files.get(first.evidence_paths[0])?.text,original);
   assert.deepEqual((await recallEpisodes(f.env,{query:'陶艺课',mode:'timeline'})).matches.map(m=>m.revision),[3,1]);
   assert.deepEqual((await recallEpisodes(f.env,{query:'陶艺课'})).matches.map(m=>m.revision),[3]);
+});
+
+test('source-window drift preserves original Evidence and recovers legacy pending revisions',async()=>{
+  const f=fixture();
+  const initial=evidence.map(item=>({...item,source:{...item.source,source_window:'original visible window'}}));
+  const first=await captureEpisode(f.env,{capture_id:'cap_window_first',episode,evidence:initial},scopes,f.fetcher);
+  const original=f.files.get(first.evidence_paths[0])?.text;
+  const extra={...initial[2],evidence_id:'ev_synthetic_extra_1',content:'我想再比较一天。'};
+  const revised={...episode,evidence_refs:[...episode.evidence_refs,extra.evidence_id]};
+  const drift=[...initial.map((item,i)=>i===0?{...item,source:{...item.source,source_window:'later summary of window'}}:item),extra];
+  // Simulate a row durably queued by the previous Worker, without writing personal data.
+  f.fail=true;
+  const second=await captureEpisode(f.env,{capture_id:'cap_window_second',revision:2,episode:revised,evidence:drift},scopes,f.fetcher);
+  assert.equal(second.vault_synced,false);
+  f.fail=false;
+  f.sql.exec('UPDATE episode_records SET retry_after=0');
+  await syncEpisodes(f.env,f.fetcher);
+  assert.equal(f.files.get(first.evidence_paths[0])?.text,original);
+  assert.ok(f.files.has(second.path));
+  assert.ok(f.files.has(second.evidence_paths[3]));
+  const recalled=await recallEpisodes(f.env,{query:'陶艺课'});
+  assert.equal(recalled.matches[0].vault_synced,true);
+  assert.equal(recalled.matches[0].evidence[0].source.source_window,'original visible window');
+  assert.equal(JSON.parse(String(f.sql.prepare('SELECT evidence_payload FROM episode_records WHERE revision=2').get()?.evidence_payload))[0].source.source_window,'later summary of window');
+  const third=await captureEpisode(f.env,{capture_id:'cap_window_third',revision:3,episode:revised,evidence:drift},scopes,f.fetcher);
+  assert.equal(third.vault_synced,true);
+  assert.equal((await captureEpisode(f.env,{capture_id:'cap_window_third',revision:3,episode:revised,evidence:drift},scopes,f.fetcher)).deduplicated,true);
+  const changed=drift.map((item,i)=>i===0?{...item,content:'different statement'}:item);
+  await assert.rejects(captureEpisode(f.env,{capture_id:'cap_window_fourth',revision:4,episode:revised,evidence:changed},scopes,f.fetcher),/Evidence conflict/);
+  const alteredSource=drift.map((item,i)=>i===0?{...item,source:{...item.source,agent:'another-agent'}}:item);
+  await assert.rejects(captureEpisode(f.env,{capture_id:'cap_window_source_conflict',revision:4,episode:revised,evidence:alteredSource},scopes,f.fetcher),/Evidence conflict/);
+  assert.equal(f.sql.prepare('SELECT count(*) n FROM episode_records').get()?.n,3);
+  assert.equal(f.files.get(first.evidence_paths[0])?.text,original);
 });
 
 test('archive paths distinguish long IDs, punctuation and case on a case-insensitive vault', async()=>{
