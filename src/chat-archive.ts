@@ -236,9 +236,41 @@ export function episodeRecordPath(episode: Episode, revision: number) {
   const base = episodePath(episode);
   return revision === 1 ? base : base.replace(/\.md$/, `-r${revision}.md`);
 }
+// Preserve the original Evidence locator when a later snapshot merely
+// paraphrases source_window. Keep the submitted snapshot/fingerprint intact;
+// only the effective Evidence used for Vault sync and recall is canonicalized.
+async function effectiveEpisodeEvidence(
+  env: SearchEnv, episodeId: string, revision: number, items: Evidence[], strict: boolean,
+): Promise<Evidence[]> {
+  if (revision <= 1) return items;
+  const prior = await database(env).prepare(`SELECT ev.value AS evidence FROM episode_records e,
+    json_each(e.evidence_payload) ev
+    WHERE e.vault=? AND e.episode_id=? AND e.revision<?
+    AND json_extract(ev.value,'$.evidence_id') IN (SELECT value FROM json_each(?))
+    ORDER BY e.revision ASC`).bind(env.WEBDAV_ROOT, episodeId, revision,
+      JSON.stringify(items.map(item => item.evidence_id))).all<{ evidence: string }>();
+  const originals = new Map<string, Evidence>();
+  for (const row of prior.results) {
+    const item = evidenceSchema.parse(JSON.parse(row.evidence));
+    if (!originals.has(item.evidence_id)) originals.set(item.evidence_id, item);
+  }
+  const withoutWindow = (item: Evidence) => JSON.stringify({
+    ...item, source: { ...item.source, source_window: undefined },
+  });
+  return items.map(raw => {
+    const item = evidenceSchema.parse(raw), original = originals.get(item.evidence_id);
+    if (!original) return item;
+    if (withoutWindow(original) !== withoutWindow(item)) {
+      if (strict) throw new Error('Episode Evidence conflict. Use a new Evidence ID for changed facts or source fields.');
+      return item;
+    }
+    return original;
+  });
+}
 async function syncEpisodeRow(env: SearchEnv, row: EpisodeRow, fetcher: typeof fetch) {
-  const db = database(env), episode = JSON.parse(row.payload) as Episode, evidence = JSON.parse(row.evidence_payload) as Evidence[];
+  const db = database(env), episode = JSON.parse(row.payload) as Episode;
   try {
+    const evidence = await effectiveEpisodeEvidence(env, row.episode_id, row.revision, JSON.parse(row.evidence_payload) as Evidence[], true);
     const paths = new Set([ 'Agent共享', 'Agent共享/Evidence', 'Agent共享/Episodes' ]);
     for (const file of [...evidence.map(evidencePath), episodePath(episode)]) {
       const [root,kind,year,month] = file.split('/');
@@ -281,6 +313,9 @@ export async function captureEpisode(env: SearchEnv, raw: unknown, scopes: strin
   if (oldRevision && oldRevision.fingerprint !== fingerprint) throw new Error('Episode revision already used for different content.');
   if (oldRevision && oldRevision.capture_id !== value.capture_id) throw new Error('Episode revision must increase for a new capture_id.');
   if (!oldCapture && !oldRevision) {
+    // Reject substantive conflicts before persisting a new revision. A paraphrased
+    // source_window is recoverable from the first snapshot and never overwrites it.
+    await effectiveEpisodeEvidence(env, value.episode.episode_id, value.revision, value.evidence, true);
     await db.prepare(`INSERT INTO episode_records(vault,episode_id,revision,capture_id,payload,evidence_payload,fingerprint,period_start,period_end,tags,recorded_at)
       SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (
         SELECT 1 FROM episode_records WHERE vault=? AND episode_id=? AND revision>=?
@@ -320,7 +355,11 @@ export async function recallEpisodes(env: SearchEnv, raw: unknown) {
       OR EXISTS (SELECT 1 FROM json_each(e.evidence_payload) ev WHERE instr(lower(json_extract(ev.value,'$.content')),lower(?))>0)) ${latest}
     ORDER BY e.period_start DESC,e.episode_id,e.revision DESC LIMIT ?`)
     .bind(env.WEBDAV_ROOT, from, to, value.topic || '', value.topic || '', value.query, value.query, value.limit + 1).all<EpisodeRow>();
-  return { query: value.query, topic: value.topic || null, mode: value.mode, candidate_truncated: rows.results.length > value.limit, matches: rows.results.slice(0, value.limit).map(row => ({ ...JSON.parse(row.payload), revision: row.revision, capture_id: row.capture_id, evidence: JSON.parse(row.evidence_payload), path: episodeRecordPath(JSON.parse(row.payload) as Episode, row.revision), evidence_paths: (JSON.parse(row.evidence_payload) as Evidence[]).map(evidencePath), vault_synced: !!row.vault_synced, occurred_at: row.period_start })), insufficient_evidence: rows.results.length === 0, coverage: 'Only submitted Episodes and their supplied Evidence are searchable. This tool does not inspect unseen chats or reconstruct omitted messages.' };
+  const matches = await Promise.all(rows.results.slice(0, value.limit).map(async row => {
+    const evidence = await effectiveEpisodeEvidence(env, row.episode_id, row.revision, JSON.parse(row.evidence_payload) as Evidence[], false);
+    return { ...JSON.parse(row.payload), revision: row.revision, capture_id: row.capture_id, evidence, path: episodeRecordPath(JSON.parse(row.payload) as Episode, row.revision), evidence_paths: evidence.map(evidencePath), vault_synced: !!row.vault_synced, occurred_at: row.period_start };
+  }));
+  return { query: value.query, topic: value.topic || null, mode: value.mode, candidate_truncated: rows.results.length > value.limit, matches, insufficient_evidence: rows.results.length === 0, coverage: 'Only submitted Episodes and their supplied Evidence are searchable. This tool does not inspect unseen chats or reconstruct omitted messages.' };
 }
 export async function syncEpisodes(env: SearchEnv, fetcher: typeof fetch = fetch) {
   const db = database(env);
