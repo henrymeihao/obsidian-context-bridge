@@ -19,6 +19,26 @@ Cloudflare D1 基于单线程 SQLite 执行模型。随着 `shared_activity`、`
 | 索引同步写入 | 关联子查询更新 `notes`、每步双写检查点、固定 2 分钟周期 | `UPDATE ... FROM json_each`、单步单写与脏检查、`SYNC_INTERVAL_MINUTES`（默认 10 分钟） |
 | 视图与定时维护 | 并行触发、空闲仍写 `index_meta` / `memory_views`、全量刷项目视图 | 顺序化故障隔离链、跳过无变化写入、按项目增量刷新 Activity 视图 |
 
+## 实测基准（Cloudflare D1 对比）
+
+在 ~770 条 `shared_activity`、~1,640 篇已索引笔记规模的真实 Cloudflare D1 实例上，升级前（`0.11.2`）与升级后（`1.0.0`，应用 `migrations/0008_perf_indexes.sql`）的实测对照如下：
+
+| 指标 | `0.11.2` | `1.0.0` | 改善 |
+| --- | --- | --- | --- |
+| `shared_activity` 核心查询耗时 | `2,105 ms`（近 1h 峰值 `2,822 ms`） | **`4.88 ms`** | **~430× 提速** |
+| `shared_activity` 单次扫描行数 | `611,504` 行（峰值 `620,961` 行） | **`3,042` 行** | **-99.5%** |
+| 待同步活动队列检查（`vault_synced = 0`） | `763` 行 / 次 | **`0` 行 / `0.23 ms`** | **-100%** |
+| 单次活动写入触发的视图刷新 | 全量重算 `最近动态` + Top 10 项目（11×） | **按项目增量刷新**（仅刷变更项目） | **-90% 写入放大** |
+| 空闲分钟 Cron 写锁 | 每分钟 6 路并行抢锁 + 无条件写 `sync_state` / `memory_views` / `DELETE` | **顺序调度 + 空闲 0 写锁**（默认 10 分钟周期） | **消除整点写锁风暴** |
+
+远程 D1 `EXPLAIN QUERY PLAN` 实测确认两个关键子查询均转为覆盖索引查找，不再回表扫描或反复解析整表 JSON：
+
+- `SEARCH c USING COVERING INDEX shared_activity_supersedes (vault=? AND <expr>=? AND occurred_at<?)`
+- `SEARCH n USING COVERING INDEX shared_activity_task_evidence (vault=? AND project=? AND task_id=? AND occurred_at<?)`
+- `SEARCH shared_activity USING COVERING INDEX shared_activity_pending (vault=?)`
+
+> 基准边界说明：上述数字来自单一部署在 ~770 行活动记录、~1,640 篇笔记规模下的实测快照，不代表所有数据集或区域的固定延时；核心收益在于消除随记录数增长的 $O(N^2)$ 扫表与空闲后台写放大。
+
 ### 1. 纯增量 D1 部分与表达式索引（`migrations/0008_perf_indexes.sql`）
 
 新增三条 `CREATE INDEX IF NOT EXISTS` 索引（同步包含在全新安装用的 `schema.sql` 中），不改动任何现有表字段或行数据：
