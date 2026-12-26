@@ -166,7 +166,7 @@ export async function retrieveContext(env:SearchEnv & SemanticEnv,raw:RetrievalO
  const historicalBoundary=!!o.as_of||!!o.to&&Date.parse(o.to)<Date.now();
  if(historicalBoundary)gaps.push('Current live source reads were skipped for a historical time boundary; historical source versions are not reconstructed.');
  if(!o.types?.length&&!retrospective&&!historicalBoundary){
-  const freshness=await readStage('freshness_sql',()=>indexStatus(env));
+  const freshness=await readStage('freshness_sql',()=>indexStatus(env),[]);
   if(freshness.root===env.WEBDAV_ROOT){
    const titleQuery=q.replace(/我以前|我过去|我们|我的|为什么|是什么|什么|怎么|哪些|下一步|当初|当时|找一下|帮我|请|关于|这个项目|这篇文章|目前|现在|以前|记录|做到哪里|做到哪|还缺|还没|出发前|要做/g,' ').replace(/\b(?:status|next steps?|current|why)\b/gi,' ').trim()||q;
    // File names are matched on the question's own phrasing; dictionary words would match folder names.
@@ -174,12 +174,18 @@ export async function retrieveContext(env:SearchEnv & SemanticEnv,raw:RetrievalO
    const tokens=candidateTerms({...terms,exact:[...terms.exact,...extra]}).sort((a,b)=>b.weight-a.weight).slice(0,80);
    const focus=candidateTerms({exact:(o.focus||[]).map(s=>s.normalize('NFKC').toLowerCase()),expanded:[],groups:[],grams:[]});
    const focusMatch=(column:string)=>`(CASE WHEN json_extract(value,'$.boundary') THEN (' '||lower(${column})||' ') GLOB ('*[^a-z0-9]'||json_extract(value,'$.term')||'[^a-z0-9]*') ELSE instr(lower(${column}),json_extract(value,'$.term'))>0 END)`;
-   const rows=await readStage('filename_sql',()=>db.prepare(`SELECT path,modified,indexed_at,bytes,(SELECT COALESCE(SUM(json_extract(value,'$.weight')),0) FROM json_each(?) WHERE instr(lower(notes.path),json_extract(value,'$.term'))>0) AS lexical FROM notes
+   const hasFilenameTime=!!o.from||!!o.to;
+   const filenameTimeSql=hasFilenameTime?` AND COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',modified),indexed_at)>=? AND COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',modified),indexed_at)<=?`:'';
+   const filenameTimeParams=hasFilenameTime?[o.from?new Date(o.from).toISOString():'',o.to?new Date(o.to).toISOString():'9999']:[];
+   const rows=await readStage('filename_sql',()=>db.prepare(`WITH filename_candidates AS MATERIALIZED (
+    SELECT path,modified,indexed_at,bytes,
+    (WITH folded_path AS MATERIALIZED (SELECT lower(notes.path) AS head)
+     SELECT COALESCE(SUM(json_extract(value,'$.weight')),0) FROM folded_path CROSS JOIN json_each(?) WHERE instr(folded_path.head,json_extract(value,'$.term'))>0) AS lexical
+    FROM notes
     WHERE NOT (path LIKE 'Agent共享/活动记录/%' OR path LIKE 'Agent共享/个人记忆/%' OR path LIKE 'Agent共享/项目/%' OR path='Agent共享/最近动态.md')
     AND (?='[]' OR EXISTS(SELECT 1 FROM json_each(?) WHERE ${focusMatch('notes.path')} OR ${focusMatch('notes.content')}))
-    AND (?='[]' OR EXISTS(SELECT 1 FROM json_each(?) WHERE instr(lower(notes.path),value)>0 OR instr(lower(notes.content),value)>0))
-    AND COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',modified),indexed_at)>=? AND COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',modified),indexed_at)<=?
-    AND lexical>0 ORDER BY lexical DESC,path LIMIT 33`).bind(JSON.stringify(tokens),JSON.stringify(focus),JSON.stringify(focus),JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),o.from?new Date(o.from).toISOString():'',o.to?new Date(o.to).toISOString():'9999').all<{path:string;modified:string|null;indexed_at:string;lexical:number;bytes:number}>());
+    AND (?='[]' OR EXISTS(SELECT 1 FROM json_each(?) WHERE instr(lower(notes.path),value)>0 OR instr(lower(notes.content),value)>0))${filenameTimeSql}
+    ) SELECT path,modified,indexed_at,bytes,lexical FROM filename_candidates WHERE lexical>0 ORDER BY lexical DESC,path LIMIT 33`).bind(JSON.stringify(tokens),JSON.stringify(focus),JSON.stringify(focus),JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),...filenameTimeParams).all<{path:string;modified:string|null;indexed_at:string;lexical:number;bytes:number}>());
    if(rows.results.length>32)anyTruncated=true;
    const score=compileRelevance(terms);
    // A live read takes its own result slot only when the file name itself covers the question.
@@ -247,13 +253,14 @@ export async function retrieveContext(env:SearchEnv & SemanticEnv,raw:RetrievalO
  for(let rank=0;rank<o.limit;rank++)for(const lane of lanes){const hit=lane[rank];if(hit){const key=hit.kind+':'+hit.id;if(!fused.has(key))fused.set(key,live.find(h=>h.id===hit.id)||hit);}}
  const matches=allocate([...fused.values()],picks,o.limit);
  const historicalIds=effective.mode==='timeline'&&!o.focus?.length?matches.filter(hit=>hit.kind==='activity').map(hit=>hit.id):[];
- const corrections=historicalIds.length?(await db.prepare(`
+ const corrections=historicalIds.length?(await readStage('activity_sql',()=>db.prepare(`
    SELECT json_extract(payload,'$.supersedes') AS original,event_id,occurred_at,
           json_extract(payload,'$.summary') AS summary,vault_synced
-   FROM shared_activity WHERE vault=? AND json_extract(payload,'$.supersedes') IN (SELECT value FROM json_each(?))
-   AND occurred_at BETWEEN ? AND ? ORDER BY occurred_at DESC,event_id DESC LIMIT 51
+   FROM shared_activity WHERE vault=? AND json_extract(payload,'$.supersedes') IS NOT NULL
+   AND CAST(json_extract(payload,'$.supersedes') AS TEXT) IN (SELECT value FROM json_each(?))
+   AND occurred_at BETWEEN ? AND ? ORDER BY +occurred_at DESC,event_id DESC LIMIT 51
  `).bind(env.WEBDAV_ROOT,JSON.stringify(historicalIds),o.from?new Date(o.from).toISOString():'',catalogUntil)
- .all<{original:string;event_id:string;occurred_at:string;summary:string;vault_synced:number}>()).results:[];
+ .all<{original:string;event_id:string;occurred_at:string;summary:string;vault_synced:number}>())).results:[];
  if(corrections.length>50)gaps.push('Correction links capped at 50.');
  const compactActivity=activity?{
   project:subject[0].project,fetched_at:activity.fetched_at,window_start:activity.window_start,

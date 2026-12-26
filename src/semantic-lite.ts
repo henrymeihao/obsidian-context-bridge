@@ -56,14 +56,14 @@ async function eligible(env:SearchEnv, hits:Hit[], at:string, filtered:boolean) 
     "WHERE m.vault=? AND m.vault_synced=1 AND m.memory_id IN (SELECT value FROM json_each(?)) "+
     "AND json_extract(m.payload,'$.sensitivity')='normal' AND json_extract(m.payload,'$.valid_from')<=? "+
     "AND (json_extract(m.payload,'$.valid_until') IS NULL OR json_extract(m.payload,'$.valid_until')>?) "+
-    "AND NOT EXISTS (SELECT 1 FROM personal_memory c WHERE c.vault=m.vault AND c.supersedes=m.memory_id "+
+    "AND NOT EXISTS (SELECT 1 FROM personal_memory c WHERE c.vault=m.vault AND c.supersedes IS NOT NULL AND c.supersedes=m.memory_id "+
     "AND json_extract(c.payload,'$.valid_from')<=?) UNION ALL "+
     "SELECT 'activity',a.event_id FROM shared_activity a WHERE a.vault=? AND a.vault_synced=1 "+
     "AND a.event_id IN (SELECT value FROM json_each(?)) AND a.occurred_at<=? "+
     (filtered?"AND json_extract(a.payload,'$.kind') IN ('result','progress','correction','blocker') "+
       "AND json_extract(a.payload,'$.sensitivity') IS NULL ":'')+
     "AND NOT EXISTS (SELECT 1 FROM shared_activity c WHERE c.vault=a.vault "+
-    "AND json_extract(c.payload,'$.supersedes')=a.event_id AND c.occurred_at<=?)"
+    "AND json_extract(c.payload,'$.supersedes') IS NOT NULL AND CAST(json_extract(c.payload,'$.supersedes') AS TEXT)=a.event_id AND c.occurred_at<=?)"
   ).bind(env.WEBDAV_ROOT,ids('memory'),at,at,at,env.WEBDAV_ROOT,ids('activity'),at,at).all<{kind:string;id:string}>();
   return new Set(rows.results.map(r=>r.kind+':'+r.id));
 }

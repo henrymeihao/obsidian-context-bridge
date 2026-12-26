@@ -8,6 +8,8 @@
 
 [ChatGPT 主动记忆规则与验收用例](docs/proactive-episode.md)覆盖日常经历、未决问题和观点变化，依赖用户授权与客户端调用。
 
+当前 `1.0.0` 版本针对 D1 单线程锁竞争与长期数据增长完成全面性能优化：新增纯增量部分/表达式索引（`migrations/0008_perf_indexes.sql`）、物化词法候选与索引化更正查询、全读路径 `retryOnBusy` 退避重试，以及顺序化低写入 Cron 与按项目增量视图刷新；从 `0.11.x` 升级无需重新授权，详见 [1.0.0 性能与稳定性升级说明](docs/v1-scalability-upgrade.md)。
+
 ## 已有能力
 
 | 工具 | 功能 |
@@ -20,7 +22,7 @@
 | `get_activity_context` | vault 模式下，从活动数据库读取近期活动、稳定项目 ID、各任务最新明确记录及同步状态 |
 | `append_activity` | vault 模式下，单独授权后记录活动，持久排队并同步到 `Agent共享/`；生成最近动态和项目视图 |
 
-笔记原文保存在坚果云；Cloudflare D1 保存可重建的正文搜索副本，KV 保存 OAuth 状态。搜索索引由每分钟 Cron 增量刷新；读取请求不再启动扫描或写同步锁。部署时必须保留 `triggers.crons`。重要引用应使用 `read_context` 回读最新原文。引用形如 `【示例/笔记.md:L3-L5】`，不是自动生成的网页脚注。
+笔记原文保存在坚果云；Cloudflare D1 保存可重建的正文搜索副本，KV 保存 OAuth 状态。后台 Cron 顺序执行待同步队列、按项目增量视图刷新与笔记索引扫描（默认每 10 分钟一轮，可通过 `SYNC_INTERVAL_MINUTES` 在 2–60 分钟内调整），空闲时跳过无变化写入；读取请求不再启动扫描或写同步锁，并在瞬时 D1 忙锁时自动指数退避重试。部署时必须保留 `triggers.crons`。重要引用应使用 `read_context` 回读最新原文。引用形如 `【示例/笔记.md:L3-L5】`，不是自动生成的网页脚注。
 
 查找文件优先使用 `filename_indexed`，返回每条路径的 `indexedAt` 和 `lastFullScanAt`，不访问 WebDAV。它只覆盖成功索引的笔记：新文件、大文件、同步失败或已删除但尚未清理的文件可能缺失或过期，空结果不能证明实时 Vault 中不存在。需要最新目录时用 `filename` 或 `list_context`。实时文件名检索最多并发 4 个目录、每次调用最多请求 20 个目录；同一次调用不再因目录分页重复请求相同目录，跨调用仍读取实时数据。预取后尚未消费的目录保留在游标中，下一页可能重新请求。两种模式的游标不能混用；有 `nextCursor` 时须继续检索。
 
@@ -64,10 +66,10 @@ npm test
 - `src/`：OAuth、WebDAV、搜索、增量索引、受限追加和 Activity 子系统。
 - `test/`：虚构测试夹具与测试。
 - `schema.sql`：空表结构，不包含笔记数据。
-- `migrations/0001_shared_activity.sql`：从基础版升级的增量迁移，不重建索引。
+- `migrations/`：增量数据库迁移脚本（如 `0001_shared_activity.sql` 至 `0008_perf_indexes.sql` 性能优化索引），均不重建索引。
 - `skills/`：通用 ChatGPT / Codex 读写规则与安装说明，无个人看板规则。
 - `examples/`：虚构活动 JSON 和示例 Vault，静态样例不是数据库导入。
-- `docs/`：[架构](docs/architecture.md)、[字段与语义](docs/activity-schema.md)、[安全边界](docs/security.md)及[验收步骤](docs/demo.md)。
+- `docs/`：[架构](docs/architecture.md)、[字段与语义](docs/activity-schema.md)、[安全边界](docs/security.md)、[验收步骤](docs/demo.md)及 [1.0.0 升级说明](docs/v1-scalability-upgrade.md)。
 - `wrangler.example.jsonc`：无真实账号和资源 ID 的配置模板。
 - `scripts/create-owner-key.mjs`：本机生成管理员密钥和对应哈希。
 - `scripts/init-index.mjs`：初始化空索引的根目录，无需上传本地笔记。

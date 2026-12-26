@@ -64,10 +64,13 @@ export async function refreshMemoryTopic(env:SearchEnv,topic:string,fetcher:type
   const old=await request(env,path,{},fetcher);let text:string|null=null,tag:string|null=null;
   if(old.status===200){text=await textBody(old);tag=old.headers.get('etag');if(!tag||tag.startsWith('W/'))throw new Error('Memory view requires strong ETag.');}
   else{await old.body?.cancel();if(old.status!==404)throw new Error('Memory view unavailable.');}
-  const previous=await db.prepare('SELECT content FROM memory_views WHERE vault=? AND topic=?').bind(env.WEBDAV_ROOT,topic).first<string>('content');
+  const prevRow=await db.prepare('SELECT content,sync_error FROM memory_views WHERE vault=? AND topic=?').bind(env.WEBDAV_ROOT,topic).first<{content:string;sync_error:string|null}>();
+  const previous=prevRow?.content??null;
   // Unlike Activity views, personal memory views must preserve manual changes, even with a valid ETag.
   if(text!==null && text!==previous) {
-    await db.prepare("INSERT INTO memory_views(vault,topic,content,sync_error) VALUES(?,?,'','manual_view_conflict') ON CONFLICT(vault,topic) DO UPDATE SET sync_error='manual_view_conflict'").bind(env.WEBDAV_ROOT,topic).run();
+    if(prevRow?.sync_error!=='manual_view_conflict') {
+      await db.prepare("INSERT INTO memory_views(vault,topic,content,sync_error) VALUES(?,?,'','manual_view_conflict') ON CONFLICT(vault,topic) DO UPDATE SET sync_error='manual_view_conflict'").bind(env.WEBDAV_ROOT,topic).run();
+    }
     return {updated:false,conflict:true};
   }
   const rows=await db.prepare('SELECT * FROM personal_memory WHERE vault=? AND topic=? ORDER BY occurred_at,memory_id').bind(env.WEBDAV_ROOT,topic).all<MemoryRow>();
@@ -77,6 +80,9 @@ export async function refreshMemoryTopic(env:SearchEnv,topic:string,fetcher:type
     const put=await request(env,path,{method:'PUT',headers:{[tag?'If-Match':'If-None-Match']:tag||'*','Content-Type':'text/markdown; charset=utf-8'},body:content},fetcher);
     await put.body?.cancel();if(!put.ok)return {updated:false,conflict:put.status===412};
     const verify=await request(env,path,{},fetcher);if(!verify.ok||await textBody(verify)!==content)throw new Error('Memory view verification failed.');
+  }
+  if(prevRow && prevRow.content===content && prevRow.sync_error===null) {
+    return {updated:true,conflict:false};
   }
   await db.prepare('INSERT INTO memory_views(vault,topic,content,sync_error) VALUES(?,?,?,NULL) ON CONFLICT(vault,topic) DO UPDATE SET content=excluded.content,sync_error=NULL').bind(env.WEBDAV_ROOT,topic,content).run();
   return {updated:true,conflict:false};
@@ -123,20 +129,24 @@ export async function syncMemories(env:SearchEnv,fetcher:typeof fetch=fetch) {
   for(const row of pending.results)try{await mirror(env,row,fetcher);}catch(error){await failure(env,row,error);}
   const topics=await db.prepare('SELECT DISTINCT topic FROM personal_memory WHERE vault=? ORDER BY topic').bind(env.WEBDAV_ROOT).all<{topic:string}>();
   // Round-robin topic views so an old manual conflict cannot starve other topics.
-  const key='memory_view_cursor:'+env.WEBDAV_ROOT;
-  const cursor=Number(await db.prepare('SELECT value FROM index_meta WHERE key=?').bind(key).first<string>('value')||0);
-  for(let i=0;i<Math.min(3,topics.results.length);i++){
-    const topic=topics.results[(cursor+i)%topics.results.length].topic;
-    let error:string|null=null;
-    try{
-      const result=await refreshMemoryTopic(env,topic,fetcher);
-      if(!result.updated)error=result.conflict?'view_conflict':'webdav_retry';
-    }catch{error='webdav_retry';}
-    if(error)await db.prepare(`INSERT INTO memory_views(vault,topic,content,sync_error) VALUES(?,?,'',?)
-      ON CONFLICT(vault,topic) DO UPDATE SET sync_error=CASE WHEN memory_views.sync_error='manual_view_conflict' THEN memory_views.sync_error ELSE excluded.sync_error END`)
-      .bind(env.WEBDAV_ROOT,topic,error).run();
+  if(topics.results.length){
+    const key='memory_view_cursor:'+env.WEBDAV_ROOT;
+    const cursorRaw=await db.prepare('SELECT value FROM index_meta WHERE key=?').bind(key).first<string>('value');
+    const cursor=Number(cursorRaw||0);
+    for(let i=0;i<Math.min(3,topics.results.length);i++){
+      const topic=topics.results[(cursor+i)%topics.results.length].topic;
+      let error:string|null=null;
+      try{
+        const result=await refreshMemoryTopic(env,topic,fetcher);
+        if(!result.updated)error=result.conflict?'view_conflict':'webdav_retry';
+      }catch{error='webdav_retry';}
+      if(error)await db.prepare(`INSERT INTO memory_views(vault,topic,content,sync_error) VALUES(?,?,'',?)
+        ON CONFLICT(vault,topic) DO UPDATE SET sync_error=CASE WHEN memory_views.sync_error='manual_view_conflict' THEN memory_views.sync_error ELSE excluded.sync_error END`)
+        .bind(env.WEBDAV_ROOT,topic,error).run();
+    }
+    const nextCursor=String((cursor+3)%topics.results.length);
+    if(cursorRaw!==nextCursor)await db.prepare('INSERT OR REPLACE INTO index_meta(key,value) VALUES(?,?)').bind(key,nextCursor).run();
   }
-  await db.prepare('INSERT OR REPLACE INTO index_meta(key,value) VALUES(?,?)').bind(key,String(topics.results.length?(cursor+3)%topics.results.length:0)).run();
   // A healthy batch must not clear failures in topics awaiting their next turn.
   const unresolved=await db.prepare('SELECT 1 FROM memory_views WHERE vault=? AND sync_error IS NOT NULL LIMIT 1').bind(env.WEBDAV_ROOT).first();
   if(unresolved)throw new Error('Memory topic views need retry or conflict review.');

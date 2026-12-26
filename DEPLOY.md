@@ -1,5 +1,20 @@
 # 最短部署指南
 
+## 1.0.0 性能与稳定性大版本升级
+
+本版聚焦 Cloudflare D1 单线程锁竞争（`category: database; reason: busy`）与长期数据增长优化：新增 3 个纯增量部分/表达式索引、读路径查询物化与指数退避重试（`retryOnBusy`）、低写入顺序化 Cron 调度及按项目增量视图刷新，完整技术说明与回滚步骤见 [1.0.0 性能与稳定性升级说明](docs/v1-scalability-upgrade.md)。
+
+升级前先按自己的流程备份目标 D1，保留现有私有 `wrangler.jsonc` 中的 Secrets、KV、D1 绑定、自定义变量及 `triggers.crons`，再执行可重复增量迁移并部署：
+
+```sh
+npx wrangler d1 execute obsidian-context-search --remote --file migrations/0008_perf_indexes.sql --yes
+npm run deploy
+```
+
+- **可选环境变量 `SYNC_INTERVAL_MINUTES`**：控制两轮笔记索引扫描的间隔，默认 `10` 分钟（服务端自动钳制在 `2`–`60` 分钟）；不配置即生效默认值，无需修改原有 `triggers.crons`。
+- **无需重新授权**：本版不改动 OAuth scopes、KV 令牌结构或既有业务表数据，已有客户端 OAuth token / grants 全部保持有效。
+- **验证与回滚**：部署后请求 `/health` 确认返回 `version: "1.0.0"`，并用现有客户端做只读工具验证；如需回滚至 `0.11.2`，直接回退 Worker 部署即可，因 `0008` 仅新增索引，无需删除索引或重建数据库。
+
 ## 0.11.1 主动记忆修复
 
 本版只改 MCP 指令和 Episode/Evidence 召回，不改 D1 schema、OAuth scopes、已保存数据或 Cron。已经运行 0.10.0 的环境无需重新迁移、重新授权或补录历史；部署时必须保留现有私有 wrangler 配置、D1/KV、Secrets 引用和变量。先运行完整 Check CI，确认现有生产版本可回滚，部署后只读验证 `/health`、旧工具及真实 Episode 原话召回。客户端模板单独升级，真实自然触发验收不得用生产合成数据冒充。

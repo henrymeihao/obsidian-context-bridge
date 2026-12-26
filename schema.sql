@@ -20,6 +20,9 @@ CREATE TABLE IF NOT EXISTS shared_activity (
 );
 CREATE INDEX IF NOT EXISTS shared_activity_recent ON shared_activity(vault,occurred_at DESC,event_id DESC);
 CREATE INDEX IF NOT EXISTS shared_activity_project ON shared_activity(vault,project,occurred_at DESC,event_id DESC);
+CREATE INDEX IF NOT EXISTS shared_activity_supersedes ON shared_activity(vault, CAST(json_extract(payload, '$.supersedes') AS TEXT), occurred_at) WHERE json_extract(payload, '$.supersedes') IS NOT NULL;
+CREATE INDEX IF NOT EXISTS shared_activity_task_evidence ON shared_activity(vault, project, task_id, occurred_at DESC, event_id DESC) WHERE json_extract(payload, '$.evidence') IN ('user_statement', 'observed_action');
+CREATE INDEX IF NOT EXISTS shared_activity_pending ON shared_activity(vault, recorded_at, event_id) WHERE vault_synced = 0;
 
 -- Additive only; no changes to Activity, notes or existing OAuth grants.
 CREATE TABLE IF NOT EXISTS personal_memory (

@@ -91,7 +91,7 @@ test('failed note reads are not retained or silently retried by request reuse',a
    const statement=prepare(sql);
    if(sql.includes('WITH candidates AS MATERIALIZED')){
     const all=statement.all.bind(statement);
-    statement.all=async <T>()=>{if(++scans===1)throw Error('D1_ERROR: overloaded');return all<T>();};
+    statement.all=async <T>()=>{if(++scans===1)throw Error('D1_ERROR: D1_RESET');return all<T>();};
    }
    return statement;
   };

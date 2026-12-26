@@ -1,5 +1,15 @@
 import { listDirectory, readNote, type Entry } from './read.js';
 import { type SearchEnv } from './search.js';
+export interface SyncEnv extends SearchEnv {
+  SYNC_INTERVAL_MINUTES?: string;
+}
+function syncIntervalMinutes(env: SyncEnv): number {
+  const raw = env.SYNC_INTERVAL_MINUTES;
+  if (raw == null || raw.trim() === '') return 10;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return 10;
+  return Math.min(60, Math.max(2, parsed));
+}
 interface SyncState {
  generation: string; queue: { path: string; offset: number }[]; pending: Entry[];
  complete: boolean; skipped: string[]; nextScanAfter?: number; lastError?: string;
@@ -29,40 +39,64 @@ export function syncErrorCode(error: unknown): string {
   if (/^Note or directory exceeds/.test(message)) return 'response_size';
   return 'storage_or_network';
 }
-export async function syncIndex(env: SearchEnv, fetcher: typeof fetch = fetch) {
+export async function syncIndex(env: SyncEnv, fetcher: typeof fetch = fetch) {
   const db = env.SEARCH_DB;
   if (!db || env.ACCESS_MODE !== 'vault') return;
-  const now = Date.now(), lease = String(now + 120000);
+  const now = Date.now();
+  const fastMetaRows = await db.prepare("SELECT key,value FROM index_meta WHERE key IN ('root','sync_state','sync_diagnostic')").all<{ key: string; value: string }>();
+  const fastMeta = Object.fromEntries(fastMetaRows.results.map(r => [r.key, r.value]));
+  if (fastMeta.root === env.WEBDAV_ROOT && fastMeta.sync_diagnostic === undefined && fastMeta.sync_state) {
+    try {
+      const fastState = JSON.parse(fastMeta.sync_state) as SyncState;
+      if (fastState.complete && fastState.nextScanAfter && now < fastState.nextScanAfter) return;
+    } catch {}
+  }
+  const lease = String(now + 120000);
   const acquired = await db.prepare(`INSERT INTO index_meta(key,value) VALUES('sync_lock',?)
     ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE CAST(index_meta.value AS INTEGER)<? RETURNING value`).bind(lease, now).first();
   if (!acquired) return;
   try { await runSync(env, fetcher); }
   finally { await db.prepare("DELETE FROM index_meta WHERE key='sync_lock' AND value=?").bind(lease).run(); }
 }
-async function runSync(env: SearchEnv, fetcher: typeof fetch) {
+async function runSync(env: SyncEnv, fetcher: typeof fetch) {
   const db = env.SEARCH_DB;
   if (!db || env.ACCESS_MODE !== 'vault') return;
-  const root = await db.prepare("SELECT value FROM index_meta WHERE key='root'").first<string>('value');
-  if (root !== env.WEBDAV_ROOT) {
-    await db.prepare("INSERT OR REPLACE INTO index_meta(key,value) VALUES('sync_diagnostic',?)").bind('root_mismatch').run();
+  const metaRows = await db.prepare("SELECT key,value FROM index_meta WHERE key IN ('root','sync_state','sync_diagnostic')").all<{ key: string; value: string }>();
+  const meta = Object.fromEntries(metaRows.results.map(r => [r.key, r.value]));
+  if (meta.root !== env.WEBDAV_ROOT) {
+    if (meta.sync_diagnostic !== 'root_mismatch') {
+      await db.prepare("INSERT OR REPLACE INTO index_meta(key,value) VALUES('sync_diagnostic',?)").bind('root_mismatch').run();
+    }
     return;
   }
-  await db.prepare("DELETE FROM index_meta WHERE key='sync_diagnostic'").run();
-  const saved = await db.prepare("SELECT value FROM index_meta WHERE key='sync_state'").first<string>('value');
+  if (meta.sync_diagnostic !== undefined) {
+    await db.prepare("DELETE FROM index_meta WHERE key='sync_diagnostic'").run();
+  }
+  const saved = meta.sync_state;
   let state: SyncState = saved ? JSON.parse(saved) : { generation: '', queue: [], pending: [], complete: true, skipped: [] };
+  let isFresh = false;
   if (state.complete) {
     if (state.nextScanAfter && Date.now() < state.nextScanAfter) return;
     state = freshScan();
+    isFresh = true;
   }
   let requests = 0;
   state.retries ??= {}; state.deferred ??= [];
+  const snapshot = () => {
+    const { checkpointAt: _checkpointAt, ...rest } = state;
+    return JSON.stringify(rest);
+  };
+  let lastSnapshot = saved && !isFresh ? snapshot() : '';
   for (const item of [...state.deferred]) if ((state.retries[item.path]?.after ?? 0) <= Date.now()) {
     if (item.entry) state.pending.push(item.entry); else state.queue.push({path:item.path,offset:item.offset});
     state.deferred.splice(state.deferred.indexOf(item),1);
   }
   const checkpoint = async () => {
+    const snap = snapshot();
+    if (snap === lastSnapshot) return;
     state.checkpointAt = new Date().toISOString();
     await db.prepare("INSERT OR REPLACE INTO index_meta(key,value) VALUES('sync_state',?)").bind(JSON.stringify(state)).run();
+    lastSnapshot = snap;
   };
   const deadline = Date.now() + 25000;
   const deleteVerifiedMissing = async (path:string) => {
@@ -72,8 +106,6 @@ async function runSync(env: SearchEnv, fetcher: typeof fetch) {
   };
   try {
     while (requests < 10 && Date.now() < deadline && (state.pending.length || state.queue.length || state.sweepQueue?.length)) {
-      // Persist each completed item/page; an interrupted Worker resumes from this checkpoint.
-      await checkpoint();
       if (state.phase==='verify') {
         const age=Date.now()-Date.parse(state.generation);
         if(state.scanVersion!==2 || !state.pruneSafe || !state.rootComplete || state.sweepBlocked || state.skipped.length || !Number.isFinite(age) || age<0 || age>MAX_SCAN_AGE_MS) {
@@ -147,9 +179,12 @@ async function runSync(env: SearchEnv, fetcher: typeof fetch) {
         if (same) unchanged.push({ path: entry.path, etag: entry.etag || previous.etag, modified:isoTime(entry.lastModified||previous.modified) });
         else state.pending.push(entry);
       }
-      if (unchanged.length) await db.prepare(`UPDATE notes SET seen_generation=?, etag=COALESCE((SELECT json_extract(value,'$.etag') FROM json_each(?) WHERE json_extract(value,'$.path')=notes.path),etag),
-        modified=COALESCE((SELECT json_extract(value,'$.modified') FROM json_each(?) WHERE json_extract(value,'$.path')=notes.path),modified)
-        WHERE path IN (SELECT json_extract(value,'$.path') FROM json_each(?))`).bind(state.generation, JSON.stringify(unchanged), JSON.stringify(unchanged), JSON.stringify(unchanged)).run();
+      if (unchanged.length) await db.prepare(`UPDATE notes
+        SET seen_generation = ?,
+            etag = COALESCE(json_extract(j.value, '$.etag'), notes.etag),
+            modified = COALESCE(json_extract(j.value, '$.modified'), notes.modified)
+        FROM json_each(?) AS j
+        WHERE notes.path = json_extract(j.value, '$.path')`).bind(state.generation, JSON.stringify(unchanged)).run();
       for (const entry of page.entries) if (entry.type === 'directory') state.queue.push({ path: entry.path, offset: 0 });
       if (page.nextOffset == null) state.queue.shift(); else current.offset = page.nextOffset;
       delete state.retries[workPath]; state.lastProgressAt = new Date().toISOString();
@@ -189,7 +224,7 @@ async function runSync(env: SearchEnv, fetcher: typeof fetch) {
           // No global DELETE: every removed index row has its own live GET 404.
           if(eligible)await db.prepare("INSERT OR REPLACE INTO index_meta(key,value) VALUES('last_full_scan_at',?)").bind(new Date().toISOString()).run();
           state.complete = true;
-          state.nextScanAfter = Date.now() + 2 * 60000;
+          state.nextScanAfter = Date.now() + syncIntervalMinutes(env) * 60000;
         }
       }
     }

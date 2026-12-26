@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { noteUrl } from './read.js';
+import { retryOnBusy } from './read-diagnostics.js';
 import type { SearchEnv } from './search.js';
 
 export const ACTIVITY_SCOPE = 'context:write:activity';
@@ -118,19 +119,19 @@ export async function getActivityContext(env: SearchEnv, options: {days?:number;
   }catch{throw new Error('Activity cursor invalid or filters changed.');}
   const query=`SELECT a.* FROM shared_activity a WHERE a.vault=? AND a.occurred_at>=? AND a.occurred_at<? AND (?='' OR a.project=?)
     AND (a.occurred_at<? OR (a.occurred_at=? AND a.event_id<?))
-    AND NOT EXISTS (SELECT 1 FROM shared_activity c WHERE c.vault=a.vault AND json_extract(c.payload,'$.supersedes')=a.event_id)
-    ORDER BY a.occurred_at DESC,a.recorded_at DESC,a.event_id DESC LIMIT ?`;
+    AND NOT EXISTS (SELECT 1 FROM shared_activity c WHERE c.vault=a.vault AND json_extract(c.payload,'$.supersedes') IS NOT NULL AND CAST(json_extract(c.payload,'$.supersedes') AS TEXT)=a.event_id)
+    ORDER BY a.occurred_at DESC,a.event_id DESC LIMIT ?`;
   // event_id is the stable tie-breaker for cursor pagination.
-  const rows=await db.prepare(query.replace('a.occurred_at DESC,a.recorded_at DESC,a.event_id DESC','a.occurred_at DESC,a.event_id DESC'))
-    .bind(env.WEBDAV_ROOT,cutoff,end,options.project||'',options.project||'',before,before,beforeId,limit+1).all<Row>();
+  const rows=await retryOnBusy(()=>db.prepare(query)
+    .bind(env.WEBDAV_ROOT,cutoff,end,options.project||'',options.project||'',before,before,beforeId,limit+1).all<Row>());
   const page=rows.results.slice(0,limit),last=page.at(-1);
-  const projects=await db.prepare(`SELECT project,MAX(occurred_at) AS last_activity_at,COUNT(*) AS events FROM shared_activity WHERE vault=? GROUP BY project ORDER BY last_activity_at DESC LIMIT 100`).bind(env.WEBDAV_ROOT).all();
-  const pending=await db.prepare('SELECT COUNT(*) AS n FROM shared_activity WHERE vault=? AND vault_synced=0').bind(env.WEBDAV_ROOT).first<{n:number}>();
-  const syncError=await db.prepare('SELECT value FROM index_meta WHERE key=?').bind('activity_last_error:'+env.WEBDAV_ROOT).first<string>('value');
-  const tasks=options.project ? await db.prepare(`WITH current AS (SELECT a.*,ROW_NUMBER() OVER(PARTITION BY a.task_id ORDER BY a.occurred_at DESC,a.recorded_at DESC,a.event_id DESC) AS rn
+  const projects=await retryOnBusy(()=>db.prepare(`SELECT project,MAX(occurred_at) AS last_activity_at,COUNT(*) AS events FROM shared_activity WHERE vault=? GROUP BY project ORDER BY last_activity_at DESC LIMIT 100`).bind(env.WEBDAV_ROOT).all());
+  const pending=await retryOnBusy(()=>db.prepare('SELECT COUNT(*) AS n FROM shared_activity WHERE vault=? AND vault_synced=0').bind(env.WEBDAV_ROOT).first<{n:number}>());
+  const syncError=await retryOnBusy(()=>db.prepare('SELECT value FROM index_meta WHERE key=?').bind('activity_last_error:'+env.WEBDAV_ROOT).first<string>('value'));
+  const tasks=options.project ? await retryOnBusy(()=>db.prepare(`WITH current AS (SELECT a.*,ROW_NUMBER() OVER(PARTITION BY a.task_id ORDER BY a.occurred_at DESC,a.recorded_at DESC,a.event_id DESC) AS rn
     FROM shared_activity a WHERE a.vault=? AND a.project=? AND json_extract(a.payload,'$.evidence') IN ('user_statement','observed_action')
-    AND NOT EXISTS (SELECT 1 FROM shared_activity c WHERE c.vault=a.vault AND json_extract(c.payload,'$.supersedes')=a.event_id))
-    SELECT * FROM current WHERE rn=1 ORDER BY occurred_at DESC LIMIT 100`).bind(env.WEBDAV_ROOT,options.project).all<Row>() : {results:[]};
+    AND NOT EXISTS (SELECT 1 FROM shared_activity c WHERE c.vault=a.vault AND json_extract(c.payload,'$.supersedes') IS NOT NULL AND CAST(json_extract(c.payload,'$.supersedes') AS TEXT)=a.event_id))
+    SELECT * FROM current WHERE rn=1 ORDER BY occurred_at DESC LIMIT 100`).bind(env.WEBDAV_ROOT,options.project).all<Row>()) : {results:[]};
   return {fetched_at:new Date().toISOString(),timezone:'Asia/Shanghai',window_start:cutoff,window_end:options.date?end:null,activities:page.map(publicRow),projects:projects.results,tasks:tasks.results.map(publicRow),
     next_cursor:rows.results.length>limit&&last?btoa(JSON.stringify({signature,cutoff,before:last.occurred_at,id:last.event_id})):null,
     pending_vault_sync:pending?.n||0,last_sync_error:syncError?JSON.parse(syncError):null,coverage:'Only submitted activities are known. Missing records do not mean no work happened. Proposals/inferences are not completed work. Task states are reported evidence, not live external checks.'};
@@ -154,43 +155,74 @@ function renderList(rows: ReturnType<typeof publicRow>[]) {
 }
 export async function refreshActivityViews(env:SearchEnv,fetcher:typeof fetch=fetch) {
   const db=database(env),key='activity_projection_lock:'+env.WEBDAV_ROOT,now=Date.now(),lease=String(now+240000);
-  const revision=JSON.stringify(await db.prepare('SELECT COUNT(*) AS n,MAX(recorded_at) AS latest,SUM(vault_synced) AS synced FROM shared_activity WHERE vault=?').bind(env.WEBDAV_ROOT).first())+dateCN(new Date().toISOString());
+  const stats=await db.prepare('SELECT COUNT(*) AS n,MAX(recorded_at) AS latest,SUM(vault_synced) AS synced FROM shared_activity WHERE vault=?').bind(env.WEBDAV_ROOT).first<{n:number;latest:string|null;synced:number|null}>();
+  if(!stats?.n)return true;
+  const todayCN=dateCN(new Date().toISOString());
+  const revision=JSON.stringify(stats)+todayCN;
   const revisionKey='activity_projection_revision:'+env.WEBDAV_ROOT;
   const previous=await db.prepare('SELECT value FROM index_meta WHERE key=?').bind(revisionKey).first<string>('value');
   if(previous===revision)return true;
   const acquired=await db.prepare(`INSERT INTO index_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE CAST(index_meta.value AS INTEGER)<? RETURNING value`).bind(key,lease,now).first();
   if(!acquired)return false;
+  const projRevKey='activity_project_revisions:'+env.WEBDAV_ROOT;
+  let nextMap:Record<string,string>|null=null;
+  let mapChanged=false;
   try {
     await replaceView(env,`${ACTIVITY_ROOT}/最近动态.md`,async()=>{
       const data=await getActivityContext(env,{days:7,limit:100});
       return `# 最近动态\n\n> 自动生成，请通过新增活动或更正更新；手工写的正文请放在其他笔记。\n> 北京时间 ${dateCN(new Date().toISOString())}，最近记录时间 ${data.activities[0]?.recorded_at||'暂无'}。仅覆盖已提交的活动，最近 7 天最多 100 条${data.next_cursor?'，还有更多，请用 MCP 翻页':''}。\n\n${renderList(data.activities)}\n## 项目入口\n\n${data.projects.map((p:any)=>`- [[${ACTIVITY_ROOT}/项目/${p.project}.md|${p.project}]]`).join('\n')}\n`;
     },fetcher);
-    const projects=await db.prepare('SELECT project FROM shared_activity WHERE vault=? GROUP BY project ORDER BY MAX(recorded_at) DESC LIMIT 10').bind(env.WEBDAV_ROOT).all<{project:string}>();
-    for(const {project} of projects.results)await replaceView(env,`${ACTIVITY_ROOT}/项目/${project}.md`,async()=>{
-      const data=await getActivityContext(env,{project,days:90,limit:30});
-      return `# ${one(data.activities[0]?.project_name||project)}\n\n> 自动生成，最近记录时间 ${data.activities[0]?.recorded_at||data.tasks[0]?.recorded_at||'暂无'}；按任务列出最新明确记录，不能将某个任务完成理解为整个项目完成。\n\n## 各任务当前记录（最多 100 个）\n\n${renderList(data.tasks)}\n## 近期活动（最多 30 条，90 天范围）\n\n${renderList(data.activities)}\n`;
-    },fetcher);
+    const projects=await db.prepare('SELECT project,COUNT(*) AS n,MAX(recorded_at) AS latest,SUM(vault_synced) AS synced FROM shared_activity WHERE vault=? GROUP BY project ORDER BY latest DESC LIMIT 10').bind(env.WEBDAV_ROOT).all<{project:string;n:number;latest:string|null;synced:number|null}>();
+    const savedRaw=await db.prepare('SELECT value FROM index_meta WHERE key=?').bind(projRevKey).first<string>('value');
+    let savedMap:Record<string,string>={};
+    if(savedRaw)try{const parsed=JSON.parse(savedRaw);if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed))savedMap=parsed as Record<string,string>;}catch{}
+    nextMap={};
+    for(const row of projects.results){
+      if(typeof savedMap[row.project]==='string')nextMap[row.project]=savedMap[row.project];
+    }
+    for(const row of projects.results){
+      const projRev=JSON.stringify({n:row.n,latest:row.latest,synced:row.synced})+todayCN;
+      if(savedMap[row.project]===projRev)continue;
+      await replaceView(env,`${ACTIVITY_ROOT}/项目/${row.project}.md`,async()=>{
+        const data=await getActivityContext(env,{project:row.project,days:90,limit:30});
+        return `# ${one(data.activities[0]?.project_name||row.project)}\n\n> 自动生成，最近记录时间 ${data.activities[0]?.recorded_at||data.tasks[0]?.recorded_at||'暂无'}；按任务列出最新明确记录，不能将某个任务完成理解为整个项目完成。\n\n## 各任务当前记录（最多 100 个）\n\n${renderList(data.tasks)}\n## 近期活动（最多 30 条，90 天范围）\n\n${renderList(data.activities)}\n`;
+      },fetcher);
+      nextMap[row.project]=projRev;
+      mapChanged=true;
+    }
+    if(mapChanged || Object.keys(savedMap).length!==Object.keys(nextMap).length){
+      await db.prepare('INSERT INTO index_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').bind(projRevKey,JSON.stringify(nextMap)).run();
+      mapChanged=false;
+    }
     await db.prepare('INSERT INTO index_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').bind(revisionKey,revision).run();
     return true;
-  }finally{await db.prepare('DELETE FROM index_meta WHERE key=? AND value=?').bind(key,lease).run();}
+  }finally{
+    if(mapChanged && nextMap){
+      try{await db.prepare('INSERT INTO index_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').bind(projRevKey,JSON.stringify(nextMap)).run();}catch{}
+    }
+    await db.prepare('DELETE FROM index_meta WHERE key=? AND value=?').bind(key,lease).run();
+  }
 }
 export async function syncActivities(env:SearchEnv,fetcher:typeof fetch=fetch) {
   const db=database(env);
-  const cursorKey='activity_sync_cursor:'+env.WEBDAV_ROOT;
-  const cursorId=await db.prepare('SELECT value FROM index_meta WHERE key=?').bind(cursorKey).first<string>('value');
-  const cursor=cursorId?await db.prepare('SELECT recorded_at,event_id FROM shared_activity WHERE vault=? AND event_id=?').bind(env.WEBDAV_ROOT,cursorId).first<Pick<Row,'recorded_at'|'event_id'>>():null;
-  const pending=await db.prepare(`SELECT * FROM shared_activity WHERE vault=? AND vault_synced=0
-    ORDER BY (recorded_at>? OR (recorded_at=? AND event_id>?)) DESC,recorded_at,event_id LIMIT 5`)
-    .bind(env.WEBDAV_ROOT,cursor?.recorded_at||'',cursor?.recorded_at||'',cursor?.event_id||'').all<Row>();
-  const count=await db.prepare('SELECT COUNT(*) AS n FROM shared_activity WHERE vault=?').bind(env.WEBDAV_ROOT).first<{n:number}>();
-  if(!count?.n)return;
-  if(pending.results.length)await ensureDirectories(env,fetcher);
-  for(const row of pending.results){
-    // Persist the attempted position first so interruption cannot pin the queue head.
-    await db.prepare('INSERT OR REPLACE INTO index_meta(key,value) VALUES(?,?)').bind(cursorKey,row.event_id).run();
-    try{await mirrorRow(env,row,fetcher);}catch{/* Keep the immutable event queued for its next turn. */}
+  const hasPending=await db.prepare('SELECT 1 FROM shared_activity WHERE vault=? AND vault_synced=0 LIMIT 1').bind(env.WEBDAV_ROOT).first();
+  if(hasPending){
+    const cursorKey='activity_sync_cursor:'+env.WEBDAV_ROOT;
+    const cursorId=await db.prepare('SELECT value FROM index_meta WHERE key=?').bind(cursorKey).first<string>('value');
+    const cursor=cursorId?await db.prepare('SELECT recorded_at,event_id FROM shared_activity WHERE vault=? AND event_id=?').bind(env.WEBDAV_ROOT,cursorId).first<Pick<Row,'recorded_at'|'event_id'>>():null;
+    const pending=await db.prepare(`SELECT * FROM shared_activity WHERE vault=? AND vault_synced=0
+      ORDER BY (recorded_at>? OR (recorded_at=? AND event_id>?)) DESC,recorded_at,event_id LIMIT 5`)
+      .bind(env.WEBDAV_ROOT,cursor?.recorded_at||'',cursor?.recorded_at||'',cursor?.event_id||'').all<Row>();
+    if(pending.results.length)await ensureDirectories(env,fetcher);
+    for(const row of pending.results){
+      // Persist the attempted position first so interruption cannot pin the queue head.
+      await db.prepare('INSERT OR REPLACE INTO index_meta(key,value) VALUES(?,?)').bind(cursorKey,row.event_id).run();
+      try{await mirrorRow(env,row,fetcher);}catch{/* Keep the immutable event queued for its next turn. */}
+    }
   }
   await refreshActivityViews(env,fetcher);
-  const remaining=await db.prepare('SELECT 1 FROM shared_activity WHERE vault=? AND vault_synced=0 LIMIT 1').bind(env.WEBDAV_ROOT).first();
-  if(remaining)throw new Error('Activity some queued records need retry or conflict review.');
+  if(hasPending){
+    const remaining=await db.prepare('SELECT 1 FROM shared_activity WHERE vault=? AND vault_synced=0 LIMIT 1').bind(env.WEBDAV_ROOT).first();
+    if(remaining)throw new Error('Activity some queued records need retry or conflict review.');
+  }
 }

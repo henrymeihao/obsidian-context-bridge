@@ -14,7 +14,8 @@ test('activity migration is additive, repeatable and matches fresh install schem
     assert.equal(db.prepare('SELECT value FROM index_meta').get()!.value,'fixture');
     fresh.exec(readFileSync(new URL('../schema.sql',import.meta.url),'utf8'));
     assert.deepEqual(db.prepare('PRAGMA table_info(shared_activity)').all(),fresh.prepare('PRAGMA table_info(shared_activity)').all());
-    assert.deepEqual(db.prepare('PRAGMA index_list(shared_activity)').all(),fresh.prepare('PRAGMA index_list(shared_activity)').all());
+    const freshIndexes=new Set((fresh.prepare('PRAGMA index_list(shared_activity)').all() as {name:string}[]).map(row=>row.name));
+    for(const row of db.prepare('PRAGMA index_list(shared_activity)').all() as {name:string}[])assert.ok(freshIndexes.has(row.name));
   } finally {db.close();fresh.close();}
 });
 
@@ -61,4 +62,25 @@ test('semantic budget migration is repeatable and cannot reset reservations',t=>
  assert.throws(()=>db.prepare('UPDATE semantic_daily_usage SET reserved=501').run(),/CHECK/);
  const schema="SELECT sql FROM sqlite_master WHERE name='semantic_daily_usage'";
  assert.deepEqual(db.prepare(schema).get(),fresh.prepare(schema).get());
+});
+
+test('v1 perf index migration 0008 is additive, repeatable, preserves data and matches fresh schema',t=>{
+ const db=new DatabaseSync(':memory:'),fresh=new DatabaseSync(':memory:');
+ t.after(()=>{db.close();fresh.close();});
+ db.exec(readFileSync(new URL('../migrations/0001_shared_activity.sql',import.meta.url),'utf8'));
+ const insert=db.prepare('INSERT INTO shared_activity(vault,event_id,payload,fingerprint,project,task_id,occurred_at,recorded_at,vault_synced) VALUES(?,?,?,?,?,?,?,?,?)');
+ insert.run('fixture','ev_base_0001',JSON.stringify({evidence:'user_statement',summary:'Initial task state'}),'hash1','demo','task-a','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z',1);
+ insert.run('fixture','ev_corr_0002',JSON.stringify({evidence:'observed_action',supersedes:'ev_base_0001',summary:'Corrected state'}),'hash2','demo','task-a','2026-01-02T00:00:00.000Z','2026-01-02T00:00:00.000Z',0);
+ insert.run('fixture','ev_prop_0003',JSON.stringify({evidence:'assistant_proposal',summary:'Proposal only'}),'hash3','demo','task-a','2026-01-03T00:00:00.000Z','2026-01-03T00:00:00.000Z',1);
+ const beforeNames=new Set((db.prepare('PRAGMA index_list(shared_activity)').all() as {name:string}[]).map(r=>r.name));
+ for(const name of ['shared_activity_supersedes','shared_activity_task_evidence','shared_activity_pending'])assert.equal(beforeNames.has(name),false);
+ const migration=readFileSync(new URL('../migrations/0008_perf_indexes.sql',import.meta.url),'utf8');
+ db.exec(migration);db.exec(migration);
+ fresh.exec(readFileSync(new URL('../schema.sql',import.meta.url),'utf8'));
+ assert.equal((db.prepare('SELECT COUNT(*) AS n FROM shared_activity').get() as {n:number}).n,3);
+ assert.equal((db.prepare("SELECT json_extract(payload,'$.supersedes') AS s FROM shared_activity WHERE event_id='ev_corr_0002'").get() as {s:string}).s,'ev_base_0001');
+ assert.deepEqual(db.prepare('PRAGMA table_info(shared_activity)').all(),fresh.prepare('PRAGMA table_info(shared_activity)').all());
+ assert.deepEqual(db.prepare('PRAGMA index_list(shared_activity)').all(),fresh.prepare('PRAGMA index_list(shared_activity)').all());
+ const indexSql="SELECT name,sql FROM sqlite_master WHERE type='index' AND tbl_name='shared_activity' AND sql IS NOT NULL ORDER BY name";
+ assert.deepEqual(db.prepare(indexSql).all(),fresh.prepare(indexSql).all());
 });

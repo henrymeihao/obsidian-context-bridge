@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { immutableFile, request, textBody } from './activity.js';
 import { safeParts, noteUrl } from './read.js';
 import type { SearchEnv } from './search.js';
+import { retryOnBusy } from './read-diagnostics.js';
 import {
   captureExperienceSchema as episodeCaptureSchema,
   evidenceSchema,
@@ -161,7 +162,10 @@ async function syncArchiveRows(env: SearchEnv, rows: ArchiveMessageRow[], fetche
 // A message can belong to several capture windows. Its original capture_id
 // records provenance only. The immutable envelope defines batch membership.
 async function refreshCaptures(env: SearchEnv) {
-  await database(env).prepare(`UPDATE chat_archive_captures AS c SET vault_synced=1
+  const db = database(env);
+  const pending = await db.prepare('SELECT 1 FROM chat_archive_captures WHERE vault=? AND vault_synced=0 LIMIT 1').bind(env.WEBDAV_ROOT).first();
+  if (!pending) return;
+  await db.prepare(`UPDATE chat_archive_captures AS c SET vault_synced=1
     WHERE c.vault=? AND c.vault_synced=0 AND NOT EXISTS (
       SELECT 1 FROM json_each(c.payload,'$.messages') j
       LEFT JOIN chat_archive_messages m ON m.vault=c.vault AND m.conversation_id=c.conversation_id
@@ -349,14 +353,14 @@ export async function recallEpisodes(env: SearchEnv, raw: unknown) {
   const value = recallEpisodesSchema.parse(raw), db = database(env);
   const from = value.from ? new Date(value.from).toISOString().slice(0, 10) : '', to = value.to ? new Date(value.to).toISOString().slice(0, 10) : '9999-12-31';
   const latest = value.mode === 'current' ? `AND NOT EXISTS (SELECT 1 FROM episode_records newer WHERE newer.vault=e.vault AND newer.episode_id=e.episode_id AND newer.revision>e.revision)` : '';
-  const rows = await db.prepare(`SELECT e.* FROM episode_records e WHERE e.vault=? AND e.period_end>=? AND e.period_start<=?
+  const rows = await retryOnBusy(() => db.prepare(`SELECT e.* FROM episode_records e WHERE e.vault=? AND e.period_end>=? AND e.period_start<=?
     AND (?='' OR EXISTS (SELECT 1 FROM json_each(e.tags) WHERE lower(value)=lower(?)))
     AND (EXISTS (SELECT 1 FROM json_tree(e.payload) WHERE type='text' AND instr(lower(atom),lower(?))>0)
       OR EXISTS (SELECT 1 FROM json_each(e.evidence_payload) ev WHERE instr(lower(json_extract(ev.value,'$.content')),lower(?))>0)) ${latest}
     ORDER BY e.period_start DESC,e.episode_id,e.revision DESC LIMIT ?`)
-    .bind(env.WEBDAV_ROOT, from, to, value.topic || '', value.topic || '', value.query, value.query, value.limit + 1).all<EpisodeRow>();
+    .bind(env.WEBDAV_ROOT, from, to, value.topic || '', value.topic || '', value.query, value.query, value.limit + 1).all<EpisodeRow>());
   const matches = await Promise.all(rows.results.slice(0, value.limit).map(async row => {
-    const evidence = await effectiveEpisodeEvidence(env, row.episode_id, row.revision, JSON.parse(row.evidence_payload) as Evidence[], false);
+    const evidence = await retryOnBusy(() => effectiveEpisodeEvidence(env, row.episode_id, row.revision, JSON.parse(row.evidence_payload) as Evidence[], false));
     return { ...JSON.parse(row.payload), revision: row.revision, capture_id: row.capture_id, evidence, path: episodeRecordPath(JSON.parse(row.payload) as Episode, row.revision), evidence_paths: evidence.map(evidencePath), vault_synced: !!row.vault_synced, occurred_at: row.period_start };
   }));
   return { query: value.query, topic: value.topic || null, mode: value.mode, candidate_truncated: rows.results.length > value.limit, matches, insufficient_evidence: rows.results.length === 0, coverage: 'Only submitted Episodes and their supplied Evidence are searchable. This tool does not inspect unseen chats or reconstruct omitted messages.' };
@@ -379,5 +383,7 @@ export async function runCaptureSync(env: SearchEnv, queue: 'chat_archive' | 'ep
     await db.prepare('INSERT OR REPLACE INTO index_meta(key,value) VALUES(?,?)').bind(key,JSON.stringify(error)).run();
     return;
   }
-  await db.prepare('DELETE FROM index_meta WHERE key=?').bind(key).run();
+  if (await db.prepare('SELECT 1 FROM index_meta WHERE key=?').bind(key).first()) {
+    await db.prepare('DELETE FROM index_meta WHERE key=?').bind(key).run();
+  }
 }

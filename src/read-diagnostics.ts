@@ -13,12 +13,17 @@ function isBusy(error:unknown){
  return false;
 }
 
-export async function readStage<T>(stage:ReadStage,action:()=>Promise<T>):Promise<T>{
+export async function retryOnBusy<T>(action:()=>Promise<T>,delaysMs=[50,150,350]):Promise<T>{
  for(let attempt=0;;attempt++)try{return await action();}
  catch(error){
-  if(!isBusy(error)||attempt===2)throw error instanceof ReadFailure?error:new ReadFailure(stage,error);
-  await new Promise(resolve=>setTimeout(resolve,5*(attempt+1)));
+  if(!isBusy(error)||attempt>=delaysMs.length)throw error;
+  await new Promise(resolve=>setTimeout(resolve,delaysMs[attempt]));
  }
+}
+
+export async function readStage<T>(stage:ReadStage,action:()=>Promise<T>,delaysMs?:number[]):Promise<T>{
+ try{return await retryOnBusy(action,delaysMs);}
+ catch(error){throw error instanceof ReadFailure?error:new ReadFailure(stage,error);}
 }
 
 type ReadErrorCategory='database'|'serialization'|'timeout'|'webdav'|'invalid_data'|'configuration'|'scope'|'unknown';

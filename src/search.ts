@@ -1,6 +1,7 @@
 import { RE2JS } from 're2js';
 import { z } from 'zod';
 import { safeParts, type ReadEnv } from './read.js';
+import { retryOnBusy } from './read-diagnostics.js';
 
 export interface SearchEnv extends ReadEnv { SEARCH_DB?: D1Database }
 export interface SearchOptions {
@@ -58,10 +59,11 @@ export function findLines(note: IndexedNote, options: SearchOptions, afterLine =
 }
 export async function indexStatus(env: SearchEnv) {
   if (!env.SEARCH_DB) throw new Error('Note full-text index is not configured.');
-  const [meta, counts] = await Promise.all([
-    env.SEARCH_DB.prepare('SELECT key,value FROM index_meta').all<{ key: string; value: string }>(),
-    env.SEARCH_DB.prepare('SELECT COUNT(*) AS notes, MIN(indexed_at) AS oldestIndexedAt, MAX(indexed_at) AS newestIndexedAt FROM notes').first(),
-  ]);
+  const db = env.SEARCH_DB;
+  const [meta, counts] = await retryOnBusy(() => Promise.all([
+    db.prepare('SELECT key,value FROM index_meta').all<{ key: string; value: string }>(),
+    db.prepare('SELECT COUNT(*) AS notes, MIN(indexed_at) AS oldestIndexedAt, MAX(indexed_at) AS newestIndexedAt FROM notes').first(),
+  ]));
   const values = Object.fromEntries(meta.results.map(r => [r.key, r.value]));
   return { ...counts, observedAt: new Date().toISOString(), root: values.root, lastFullScanAt: values.last_full_scan_at || null,
     chat_archive_last_error: JSON.parse(values['chat_archive_last_error:'+env.WEBDAV_ROOT] || 'null'),
@@ -81,7 +83,8 @@ export async function searchIndexedFilenames(env: SearchEnv, options: SearchOpti
   const matcher = compileQuery(options.query, options.regex, options.caseSensitive);
   const glob = compileGlob(options.glob);
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error('Note search parameters are invalid.');
-  const meta = await env.SEARCH_DB.prepare("SELECT key,value FROM index_meta WHERE key IN ('root','last_full_scan_at')").all<{key: string; value: string}>();
+  const db = env.SEARCH_DB;
+  const meta = await retryOnBusy(() => db.prepare("SELECT key,value FROM index_meta WHERE key IN ('root','last_full_scan_at')").all<{key: string; value: string}>());
   const values = Object.fromEntries(meta.results.map(row => [row.key, row.value]));
   if (values.root !== env.WEBDAV_ROOT) throw new Error('Note search index root does not match the permitted vault.');
   const signature = JSON.stringify(['filename_indexed', env.WEBDAV_ROOT, options.query, path, options.glob || '', !!options.regex, !!options.caseSensitive]);
@@ -99,9 +102,9 @@ export async function searchIndexedFilenames(env: SearchEnv, options: SearchOpti
   const matches: {path: string; type: 'note'; bytes: number; lastModified: string | null; etag: string | null; indexedAt: string}[] = [];
   let scannedFiles = 0, exhausted = false;
   for (let batch = 0; batch < 10 && matches.length < limit; batch++) {
-    const rows = await env.SEARCH_DB.prepare(`SELECT path,bytes,modified,etag,indexed_at FROM notes
+    const rows = await retryOnBusy(() => db.prepare(`SELECT path,bytes,modified,etag,indexed_at FROM notes
       WHERE path > ? AND (? = '' OR path = ? OR instr(path,?) = 1)
-      ORDER BY path COLLATE BINARY LIMIT 100`).bind(afterPath, path, path, path + '/').all<FilenameRow>();
+      ORDER BY path COLLATE BINARY LIMIT 100`).bind(afterPath, path, path, path + '/').all<FilenameRow>());
     for (const row of rows.results) {
       safeParts(row.path);
       afterPath = row.path; scannedFiles++;
@@ -128,7 +131,8 @@ export async function searchContent(env: SearchEnv, options: SearchOptions) {
   const glob = compileGlob(options.glob);
   const limit = options.limit ?? 30, contextLines = options.contextLines ?? 2;
   if (!Number.isInteger(limit) || limit < 1 || limit > 100 || !Number.isInteger(contextLines) || contextLines < 0 || contextLines > 5) throw new Error('Note search parameters are invalid.');
-  const root = await env.SEARCH_DB.prepare("SELECT value FROM index_meta WHERE key='root'").first<string>('value');
+  const db = env.SEARCH_DB;
+  const root = await retryOnBusy(() => db.prepare("SELECT value FROM index_meta WHERE key='root'").first<string>('value'));
   if (root !== env.WEBDAV_ROOT) throw new Error('Note search index root does not match the permitted vault.');
   const signature = JSON.stringify([options.query, path, options.glob || '', !!options.regex, !!options.caseSensitive, contextLines]);
   let afterPath = '', afterLine = 0;
@@ -150,7 +154,7 @@ export async function searchContent(env: SearchEnv, options: SearchOptions) {
       conditions.push(`instr(${options.caseSensitive ? 'content' : 'lower_content'},?) > 0`);
       params.push(options.caseSensitive ? options.query : options.query.toLowerCase());
     }
-    const rows = await env.SEARCH_DB.prepare(`SELECT path,content,indexed_at,modified,etag FROM notes WHERE ${conditions.join(' AND ')} ORDER BY path COLLATE BINARY LIMIT 20`).bind(...params).all<IndexedNote>();
+    const rows = await retryOnBusy(() => db.prepare(`SELECT path,content,indexed_at,modified,etag FROM notes WHERE ${conditions.join(' AND ')} ORDER BY path COLLATE BINARY LIMIT 20`).bind(...params).all<IndexedNote>());
     if (!rows.results.length) { exhausted = true; break; }
     for (const note of rows.results) {
       scannedFiles++;
