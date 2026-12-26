@@ -25,10 +25,11 @@ export type EmbeddingAI = {
 };
 export type VectorEnv = SearchEnv & Omit<SemanticEnv, 'AI'> & { AI?: SemanticEnv['AI'] | EmbeddingAI };
 
-const MAX_EMBED_CHARS = 400;
+export const MAX_EMBED_CHARS = 400;
 const BATCH_SQL_CHUNK = 50;
 const DEFAULT_MIN_SCORE = 0.5;
 const DEFAULT_RECALL_LIMIT = 8;
+const MAX_HYDRATE_SCAN = 256;
 const SYNC_EMBED_TIMEOUT_MS = 15_000;
 const utf8 = new TextEncoder();
 
@@ -170,6 +171,41 @@ export function cosineInt8(a: Uint8Array, b: Uint8Array): number {
 }
 
 /**
+ * Computes cosine similarity in [-1, 1] between a Float32/Float64 query vector and an Int8-quantized
+ * document vector stored as Uint8Array bytes. Avoids quantizing the query vector to eliminate
+ * query-side quantization error (especially on outlier dimensions) with zero schema change.
+ */
+export function cosineFloatInt8(query: ReadonlyArray<number>, docInt8: Uint8Array, precomputedQueryNorm?: number): number {
+  const len = query.length;
+  if (len === 0 || len !== docInt8.length) return 0;
+  let dot = 0;
+  let normQ = precomputedQueryNorm !== undefined ? precomputedQueryNorm * precomputedQueryNorm : 0;
+  let normD = 0;
+  if (precomputedQueryNorm !== undefined) {
+    if (!Number.isFinite(precomputedQueryNorm) || precomputedQueryNorm === 0) return 0;
+    for (let i = 0; i < len; i++) {
+      const q = query[i];
+      if (!Number.isFinite(q)) return 0;
+      const d = (docInt8[i] << 24) >> 24;
+      dot += q * d;
+      normD += d * d;
+    }
+  } else {
+    for (let i = 0; i < len; i++) {
+      const q = query[i];
+      if (!Number.isFinite(q)) return 0;
+      const d = (docInt8[i] << 24) >> 24;
+      dot += q * d;
+      normQ += q * q;
+      normD += d * d;
+    }
+  }
+  if (normQ === 0 || normD === 0) return 0;
+  const sim = dot / Math.sqrt(normQ * normD);
+  return sim > 1 ? 1 : sim < -1 ? -1 : sim;
+}
+
+/**
  * Decodes D1/Miniflare/node:sqlite BLOB values returned as Uint8Array, ArrayBuffer,
  * ArrayBufferView, or byte array (number[]) into a Uint8Array.
  */
@@ -238,6 +274,7 @@ function buildActivityEmbedText(project: string, activity: Activity): string | n
 }
 
 function buildEpisodeEmbedText(episode: Episode): string | null {
+  if (episode.sensitivity && episode.sensitivity !== 'normal') return null;
   const title = normalizeSpace(episode.title);
   if (!title || !plainText(title)) return null;
   const context = normalizeSpace(episode.context || '');
@@ -251,6 +288,28 @@ function buildEpisodeEmbedText(episode: Episode): string | null {
   if (!plainText(raw)) return null;
   const text = clipChars(raw, MAX_EMBED_CHARS);
   return plainText(text) ? text : null;
+}
+
+function buildMemoryRerankText(memory: Pick<Memory, 'summary' | 'cues'>): string | null {
+  const summary = normalizeSpace(memory.summary);
+  if (!summary || !plainText(summary)) return null;
+  const cues = (memory.cues || []).map(normalizeSpace).filter(Boolean);
+  if (cues.length && cues.every(plainText)) {
+    const raw = `${summary} (${cues.join('; ')})`;
+    if (plainText(raw)) {
+      const clipped = clipChars(raw, MAX_EMBED_CHARS);
+      if (plainText(clipped)) return clipped;
+    }
+  }
+  const clipped = clipChars(summary, MAX_EMBED_CHARS);
+  return plainText(clipped) ? clipped : null;
+}
+
+function buildActivityRerankText(activity: Pick<Activity, 'summary'>): string | null {
+  const summary = normalizeSpace(activity.summary);
+  if (!summary || !plainText(summary)) return null;
+  const clipped = clipChars(summary, MAX_EMBED_CHARS);
+  return plainText(clipped) ? clipped : null;
 }
 
 function safeJsonParse<T>(raw: string): T | null {
@@ -280,6 +339,66 @@ export async function syncSemanticVectors(
   const db = env.SEARCH_DB;
   const vault = env.WEBDAV_ROOT;
   const now = new Date().toISOString();
+  const watermarkKey = `semantic_vectors_watermark:${vault}`;
+
+  const computeWatermark = async (): Promise<{ watermark: string; saved: string | null } | null> => {
+    try {
+      const combined = await retryOnBusy(() =>
+        db.prepare(
+          "SELECT "
+          + "(SELECT COUNT(*) || '|' || COALESCE(MAX(updated_at),'') FROM semantic_vectors WHERE vault=? AND model=?) AS vec, "
+          + "(SELECT COUNT(*) || '|' || COALESCE(MAX(memory_id),'') || '|' || COALESCE(SUM(vault_synced),0) || '|' || COALESCE(SUM(length(payload)),0) || '|' || "
+          + "COALESCE(SUM(CASE WHEN json_extract(payload,'$.valid_from')<=? AND (json_extract(payload,'$.valid_until') IS NULL OR json_extract(payload,'$.valid_until')>?) THEN 1 ELSE 0 END),0) "
+          + 'FROM personal_memory WHERE vault=?) AS mem, '
+          + "(SELECT COUNT(*) || '|' || COALESCE(MAX(occurred_at),'') || '|' || COALESCE(MAX(event_id),'') || '|' || COALESCE(SUM(vault_synced),0) || '|' || COALESCE(SUM(length(payload)),0) || '|' || "
+          + 'COALESCE(SUM(CASE WHEN occurred_at<=? THEN 1 ELSE 0 END),0) '
+          + 'FROM shared_activity WHERE vault=?) AS act, '
+          + "(SELECT COUNT(*) || '|' || COALESCE(MAX(episode_id),'') || '|' || COALESCE(MAX(revision),0) || '|' || COALESCE(SUM(vault_synced),0) || '|' || COALESCE(SUM(length(payload)),0) "
+          + 'FROM episode_records WHERE vault=?) AS ep, '
+          + '(SELECT value FROM index_meta WHERE key=?) AS saved',
+        ).bind(vault, EMBEDDING_MODEL, now, now, vault, now, vault, vault, watermarkKey)
+          .first<{ vec: string; mem: string; act: string; ep: string; saved: string | null }>(),
+      );
+      const watermark = JSON.stringify({
+        day: now.slice(0, 10),
+        model: EMBEDDING_MODEL,
+        policy: env.SEMANTIC_POLICY || '',
+        vec: combined?.vec ?? '',
+        mem: combined?.mem ?? '',
+        act: combined?.act ?? '',
+        ep: combined?.ep ?? '',
+      });
+      return { watermark, saved: combined?.saved ?? null };
+    } catch (error) {
+      if (!isMissingTable(error)) throw error;
+      try {
+        const vecStat = await retryOnBusy(() =>
+          db.prepare("SELECT COUNT(*) || '|' || COALESCE(MAX(updated_at),'') AS v FROM semantic_vectors WHERE vault=? AND model=?")
+            .bind(vault, EMBEDDING_MODEL)
+            .first<{ v: string }>(),
+        );
+        return {
+          watermark: JSON.stringify({
+            day: now.slice(0, 10),
+            model: EMBEDDING_MODEL,
+            policy: env.SEMANTIC_POLICY || '',
+            vec: vecStat?.v ?? '',
+            partial: true,
+          }),
+          saved: null,
+        };
+      } catch (vecError) {
+        if (isMissingTable(vecError)) return null;
+        throw vecError;
+      }
+    }
+  };
+
+  const wm = await computeWatermark();
+  if (wm === null) return { embedded: 0, skipped: 0, pruned: 0 };
+  if (wm.saved !== null && wm.saved === wm.watermark) {
+    return { embedded: 0, skipped: 0, pruned: 0 };
+  }
 
   let existingRows: ExistingVectorMeta[];
   try {
@@ -342,6 +461,7 @@ export async function syncSemanticVectors(
       db.prepare(
         'SELECT e.episode_id, e.revision, e.payload FROM episode_records e '
         + 'WHERE e.vault=? AND e.vault_synced=1 '
+        + "AND (json_extract(e.payload,'$.sensitivity') IS NULL OR json_extract(e.payload,'$.sensitivity')='normal') "
         + 'AND NOT EXISTS (SELECT 1 FROM episode_records newer '
         + 'WHERE newer.vault=e.vault AND newer.episode_id=e.episode_id AND newer.revision>e.revision) '
         + 'ORDER BY e.period_start DESC, e.episode_id',
@@ -441,6 +561,14 @@ export async function syncSemanticVectors(
 
   const batch = toEmbed.slice(0, maxBatch);
   if (!batch.length) {
+    if (pruned > 0) {
+      const nextWm = await computeWatermark();
+      if (nextWm) {
+        await db.prepare('INSERT OR REPLACE INTO index_meta(key,value) VALUES(?,?)').bind(watermarkKey, nextWm.watermark).run().catch(() => {});
+      }
+    } else if ((existingRows.length > 0 || eligibleMap.size > 0) && wm.saved !== wm.watermark) {
+      await db.prepare('INSERT OR REPLACE INTO index_meta(key,value) VALUES(?,?)').bind(watermarkKey, wm.watermark).run().catch(() => {});
+    }
     return { embedded: 0, skipped, pruned };
   }
 
@@ -481,6 +609,12 @@ export async function syncSemanticVectors(
     );
   });
   await runStatements(db, upsertStmts);
+  if (toEmbed.length <= maxBatch) {
+    const nextWm = await computeWatermark();
+    if (nextWm) {
+      await db.prepare('INSERT OR REPLACE INTO index_meta(key,value) VALUES(?,?)').bind(watermarkKey, nextWm.watermark).run().catch(() => {});
+    }
+  }
   return { embedded: batch.length, skipped, pruned };
 }
 
@@ -517,7 +651,7 @@ export async function vectorRecallCandidates(args: {
   from?: string;
   to?: string;
 }): Promise<{
-  hits: Array<{ hit: CompactableHit; similarity: number }>;
+  hits: Array<{ hit: CompactableHit; similarity: number; rerankText?: string }>;
   calls: number;
   scanned: number;
   status?: 'daily_limit' | 'quota_unavailable' | 'unavailable';
@@ -584,7 +718,7 @@ export async function vectorRecallCandidates(args: {
   try {
     const res = await retryOnBusy(() =>
       db.prepare(
-        `SELECT kind, record_id, topic, record_type, dims, vector FROM semantic_vectors WHERE ${conditions.join(' AND ')}`,
+        `SELECT kind, record_id, topic, record_type, dims, vector FROM semantic_vectors WHERE ${conditions.join(' AND ')} ORDER BY updated_at DESC LIMIT 2000`,
       ).bind(...params).all<VectorRow>(),
     );
     vectorRows = res.results;
@@ -621,12 +755,24 @@ export async function vectorRecallCandidates(args: {
     return { hits: [], calls: 1, scanned: vectorRows.length, status: 'unavailable' };
   }
 
-  const queryVec = quantizeInt8(queryEmbedding);
+  let queryNormSq = 0;
+  for (let i = 0; i < queryEmbedding.length; i++) {
+    const v = queryEmbedding[i];
+    if (!Number.isFinite(v)) {
+      return { hits: [], calls: 1, scanned: vectorRows.length };
+    }
+    queryNormSq += v * v;
+  }
+  const queryNorm = Math.sqrt(queryNormSq);
+  if (!Number.isFinite(queryNorm) || queryNorm === 0) {
+    return { hits: [], calls: 1, scanned: vectorRows.length };
+  }
+
   const scored: Array<{ row: VectorRow; similarity: number }> = [];
   for (const row of vectorRows) {
     const vec = toUint8Array(row.vector);
-    if (!vec || vec.length !== row.dims || vec.length !== queryVec.length) continue;
-    const similarity = cosineInt8(queryVec, vec);
+    if (!vec || vec.length !== row.dims || vec.length !== queryEmbedding.length) continue;
+    const similarity = cosineFloatInt8(queryEmbedding, vec, queryNorm);
     if (similarity >= minScore) {
       scored.push({ row, similarity });
     }
@@ -641,209 +787,219 @@ export async function vectorRecallCandidates(args: {
       || a.row.kind.localeCompare(b.row.kind)
       || a.row.record_id.localeCompare(b.row.record_id),
   );
-  // Over-fetch slightly before live eligibility/excludePaths filtering so already-returned
-  // lexical hits do not starve valid vector candidates.
-  const top = scored.slice(0, Math.max(limit * 3, 24));
-  const memIds = top.filter(item => item.row.kind === 'memory').map(item => item.row.record_id);
-  const actIds = typesFilter || (!allowBroadActivity && projects.length === 0)
-    ? []
-    : top.filter(item => item.row.kind === 'activity').map(item => item.row.record_id);
-  const epIds = typesFilter ? [] : top.filter(item => item.row.kind === 'episode').map(item => item.row.record_id);
+  // Iteratively hydrate cosine-ranked batches up to a bounded cap so narrow from/to, focus,
+  // or excludePaths filters do not starve valid candidates sitting beyond the first 24 rows.
+  const batchSize = Math.max(limit * 3, 24);
+  const scanCap = Math.min(scored.length, Math.max(batchSize, MAX_HYDRATE_SCAN));
   const episodeFrom = fromIso ? fromIso.slice(0, 10) : '';
   const episodeTo = effectiveToIso.slice(0, 10);
-
-  const [memRows, actRows, epRows] = await Promise.all([
-    memIds.length
-      ? retryOnBusy(() =>
-        db.prepare(
-          'SELECT * FROM personal_memory WHERE vault=? AND memory_id IN (SELECT value FROM json_each(?)) '
-          + 'AND occurred_at>=? AND occurred_at<=?',
-        ).bind(vault, JSON.stringify(memIds), fromIso, effectiveToIso).all<MemoryRow>(),
-      )
-      : Promise.resolve({ results: [] as MemoryRow[] }),
-    actIds.length
-      ? retryOnBusy(() =>
-        db.prepare(
-          'SELECT event_id, project, task_id, payload, occurred_at, recorded_at, vault_synced '
-          + 'FROM shared_activity WHERE vault=? AND event_id IN (SELECT value FROM json_each(?)) '
-          + 'AND occurred_at>=? AND occurred_at<=?',
-        ).bind(vault, JSON.stringify(actIds), fromIso, effectiveToIso).all<ActivityHydrateRow>(),
-      )
-      : Promise.resolve({ results: [] as ActivityHydrateRow[] }),
-    epIds.length
-      ? retryOnBusy(() =>
-        db.prepare(
-          'SELECT e.episode_id, e.revision, e.payload, e.evidence_payload, e.period_start, e.recorded_at, e.vault_synced '
-          + 'FROM episode_records e '
-          + 'WHERE e.vault=? AND e.vault_synced=1 AND e.episode_id IN (SELECT value FROM json_each(?)) '
-          + 'AND e.period_end>=? AND e.period_start<=? '
-          + 'AND NOT EXISTS (SELECT 1 FROM episode_records newer '
-          + 'WHERE newer.vault=e.vault AND newer.episode_id=e.episode_id AND newer.revision>e.revision)',
-        ).bind(vault, JSON.stringify(epIds), episodeFrom, episodeTo).all<EpisodeHydrateRow>(),
-      ).catch(error => {
-        if (isMissingTable(error)) return { results: [] as EpisodeHydrateRow[] };
-        throw error;
-      })
-      : Promise.resolve({ results: [] as EpisodeHydrateRow[] }),
-  ]);
-
-  const memById = new Map(memRows.results.map(r => [r.memory_id, r]));
-  const actById = new Map(actRows.results.map(r => [r.event_id, r]));
-  const epById = new Map(epRows.results.map(r => [r.episode_id, r]));
-
-  const memTopics = [...new Set(memRows.results.map(r => r.topic))];
-  const [allowedSet, conflictHeads] = await Promise.all([
-    memIds.length || actIds.length
-      ? eligible(
-        env,
-        [
-          ...memIds.map(id => ({ kind: 'memory', id })),
-          ...actIds.map(id => ({ kind: 'activity', id })),
-        ],
-        asOf,
-        true,
-      )
-      : Promise.resolve(new Set<string>()),
-    memTopics.length
-      ? retryOnBusy(() =>
-        db.prepare(
-          "SELECT m.topic, m.type, COUNT(*) AS n FROM personal_memory m "
-          + 'WHERE m.vault=? AND m.topic IN (SELECT value FROM json_each(?)) '
-          + "AND json_extract(m.payload,'$.valid_from')<=? "
-          + "AND (json_extract(m.payload,'$.valid_until') IS NULL OR json_extract(m.payload,'$.valid_until')>?) "
-          + 'AND NOT EXISTS (SELECT 1 FROM personal_memory c WHERE c.vault=m.vault '
-          + "AND c.supersedes IS NOT NULL AND c.supersedes=m.memory_id AND json_extract(c.payload,'$.valid_from')<=?) "
-          + 'GROUP BY m.topic, m.type',
-        ).bind(vault, JSON.stringify(memTopics), asOf, asOf, asOf).all<{ topic: string; type: string; n: number }>(),
-      )
-      : Promise.resolve({ results: [] as { topic: string; type: string; n: number }[] }),
-  ]);
-
-  const conflictMap = new Map(conflictHeads.results.map(r => [`${r.topic}:${r.type}`, r.n]));
-  const hydrated: Array<{ hit: CompactableHit; similarity: number }> = [];
+  const hydrated: Array<{ hit: CompactableHit; similarity: number; rerankText?: string }> = [];
   const emittedPaths = new Set<string>();
 
-  for (const { row, similarity } of top) {
-    if (hydrated.length >= limit) break;
+  for (let offset = 0; offset < scanCap && hydrated.length < limit && !signal?.aborted; offset += batchSize) {
+    const batch = scored.slice(offset, Math.min(offset + batchSize, scanCap));
+    const memIds = batch.filter(item => item.row.kind === 'memory').map(item => item.row.record_id);
+    const actIds = typesFilter || (!allowBroadActivity && projects.length === 0)
+      ? []
+      : batch.filter(item => item.row.kind === 'activity').map(item => item.row.record_id);
+    const epIds = typesFilter ? [] : batch.filter(item => item.row.kind === 'episode').map(item => item.row.record_id);
 
-    if (row.kind === 'memory') {
-      if (!allowedSet.has(`memory:${row.record_id}`)) continue;
-      const memRow = memById.get(row.record_id);
-      if (!memRow) continue;
-      const v = publicMemory(memRow);
-      if (typesFilter && !typesFilter.has(v.type)) continue;
-      if (fromIso && v.occurred_at < fromIso) continue;
-      if (v.occurred_at > effectiveToIso) continue;
-      if (v.evidence !== 'user_statement' && v.evidence !== 'observed_action') continue;
-      if ((conflictMap.get(`${v.topic}:${v.type}`) || 0) > 1) continue;
-      if (!plainText(v.summary)) continue;
-      if (!matchesFocus(`${v.topic} ${v.summary} ${v.context} ${(v.cues || []).join(' ')}`, focus)) continue;
-      if (excludePaths.has(v.path) || emittedPaths.has(v.path)) continue;
-      const lines = renderMemory(memRow).replace(/\r\n?/g, '\n').split('\n');
-      const line = lines.indexOf('## Summary') + 3;
-      const hit: CompactableHit = {
-        kind: 'memory',
-        id: v.memory_id,
-        topic: v.topic,
-        type: v.type,
-        summary: v.summary,
-        score: similarity,
-        source: sourceReference(v.path, line, line),
-        occurred_at: v.occurred_at,
-        recorded_at: v.recorded_at,
-        evidence: v.evidence,
-        stance: v.stance,
-        vault_synced: v.vault_synced,
-        indexed_at: null,
-        conflict: false,
-        revision: v.revision,
-        source_refs: v.source_refs,
-      };
-      if (byteLength(JSON.stringify(compact(hit))) > budget) continue;
-      emittedPaths.add(hit.source.path);
-      hydrated.push({ hit, similarity });
-      continue;
-    }
+    const [memRows, actRows, epRows] = await Promise.all([
+      memIds.length
+        ? retryOnBusy(() =>
+          db.prepare(
+            'SELECT * FROM personal_memory WHERE vault=? AND memory_id IN (SELECT value FROM json_each(?)) '
+            + 'AND occurred_at>=? AND occurred_at<=?',
+          ).bind(vault, JSON.stringify(memIds), fromIso, effectiveToIso).all<MemoryRow>(),
+        )
+        : Promise.resolve({ results: [] as MemoryRow[] }),
+      actIds.length
+        ? retryOnBusy(() =>
+          db.prepare(
+            'SELECT event_id, project, task_id, payload, occurred_at, recorded_at, vault_synced '
+            + 'FROM shared_activity WHERE vault=? AND event_id IN (SELECT value FROM json_each(?)) '
+            + 'AND occurred_at>=? AND occurred_at<=?',
+          ).bind(vault, JSON.stringify(actIds), fromIso, effectiveToIso).all<ActivityHydrateRow>(),
+        )
+        : Promise.resolve({ results: [] as ActivityHydrateRow[] }),
+      epIds.length
+        ? retryOnBusy(() =>
+          db.prepare(
+            'SELECT e.episode_id, e.revision, e.payload, e.evidence_payload, e.period_start, e.recorded_at, e.vault_synced '
+            + 'FROM episode_records e '
+            + 'WHERE e.vault=? AND e.vault_synced=1 AND e.episode_id IN (SELECT value FROM json_each(?)) '
+            + 'AND e.period_end>=? AND e.period_start<=? '
+            + 'AND NOT EXISTS (SELECT 1 FROM episode_records newer '
+            + 'WHERE newer.vault=e.vault AND newer.episode_id=e.episode_id AND newer.revision>e.revision)',
+          ).bind(vault, JSON.stringify(epIds), episodeFrom, episodeTo).all<EpisodeHydrateRow>(),
+        ).catch(error => {
+          if (isMissingTable(error)) return { results: [] as EpisodeHydrateRow[] };
+          throw error;
+        })
+        : Promise.resolve({ results: [] as EpisodeHydrateRow[] }),
+    ]);
 
-    if (row.kind === 'activity') {
-      if (typesFilter) continue;
-      if (!allowBroadActivity && projects.length === 0) continue;
-      if (!allowedSet.has(`activity:${row.record_id}`)) continue;
-      const actRow = actById.get(row.record_id);
-      if (!actRow) continue;
-      if (projects.length > 0 && !projects.includes(actRow.project)) continue;
-      if (fromIso && actRow.occurred_at < fromIso) continue;
-      if (actRow.occurred_at > effectiveToIso) continue;
-      const v = safeJsonParse<Activity>(actRow.payload);
-      if (!v) continue;
-      if (allowBroadActivity) {
+    const memById = new Map(memRows.results.map(r => [r.memory_id, r]));
+    const actById = new Map(actRows.results.map(r => [r.event_id, r]));
+    const epById = new Map(epRows.results.map(r => [r.episode_id, r]));
+
+    const memTopics = [...new Set(memRows.results.map(r => r.topic))];
+    const hydrateMemIds = memRows.results.map(r => r.memory_id);
+    const hydrateActIds = actRows.results.map(r => r.event_id);
+    const [allowedSet, conflictHeads] = await Promise.all([
+      hydrateMemIds.length || hydrateActIds.length
+        ? eligible(
+          env,
+          [
+            ...hydrateMemIds.map(id => ({ kind: 'memory', id })),
+            ...hydrateActIds.map(id => ({ kind: 'activity', id })),
+          ],
+          asOf,
+          true,
+        )
+        : Promise.resolve(new Set<string>()),
+      memTopics.length
+        ? retryOnBusy(() =>
+          db.prepare(
+            "SELECT m.topic, m.type, COUNT(*) AS n FROM personal_memory m "
+            + 'WHERE m.vault=? AND m.topic IN (SELECT value FROM json_each(?)) '
+            + "AND json_extract(m.payload,'$.valid_from')<=? "
+            + "AND (json_extract(m.payload,'$.valid_until') IS NULL OR json_extract(m.payload,'$.valid_until')>?) "
+            + 'AND NOT EXISTS (SELECT 1 FROM personal_memory c WHERE c.vault=m.vault '
+            + "AND c.supersedes IS NOT NULL AND c.supersedes=m.memory_id AND json_extract(c.payload,'$.valid_from')<=?) "
+            + 'GROUP BY m.topic, m.type',
+          ).bind(vault, JSON.stringify(memTopics), asOf, asOf, asOf).all<{ topic: string; type: string; n: number }>(),
+        )
+        : Promise.resolve({ results: [] as { topic: string; type: string; n: number }[] }),
+    ]);
+
+    const conflictMap = new Map(conflictHeads.results.map(r => [`${r.topic}:${r.type}`, r.n]));
+
+    for (const { row, similarity } of batch) {
+      if (hydrated.length >= limit) break;
+
+      if (row.kind === 'memory') {
+        if (!allowedSet.has(`memory:${row.record_id}`)) continue;
+        const memRow = memById.get(row.record_id);
+        if (!memRow) continue;
+        const v = publicMemory(memRow);
+        if (typesFilter && !typesFilter.has(v.type)) continue;
+        if (fromIso && v.occurred_at < fromIso) continue;
+        if (v.occurred_at > effectiveToIso) continue;
         if (v.evidence !== 'user_statement' && v.evidence !== 'observed_action') continue;
-      } else if (v.evidence !== 'observed_action') {
+        if ((conflictMap.get(`${v.topic}:${v.type}`) || 0) > 1) continue;
+        const rerankText = buildMemoryRerankText(v);
+        if (!rerankText) continue;
+        if (!matchesFocus(`${v.topic} ${v.summary} ${v.context} ${(v.cues || []).join(' ')}`, focus)) continue;
+        if (excludePaths.has(v.path) || emittedPaths.has(v.path)) continue;
+        const lines = renderMemory(memRow).replace(/\r\n?/g, '\n').split('\n');
+        const line = lines.indexOf('## Summary') + 3;
+        const hit: CompactableHit = {
+          kind: 'memory',
+          id: v.memory_id,
+          topic: v.topic,
+          type: v.type,
+          summary: v.summary,
+          score: similarity,
+          source: sourceReference(v.path, line, line),
+          occurred_at: v.occurred_at,
+          recorded_at: v.recorded_at,
+          evidence: v.evidence,
+          stance: v.stance,
+          vault_synced: v.vault_synced,
+          indexed_at: null,
+          conflict: false,
+          revision: v.revision,
+          source_refs: v.source_refs,
+        };
+        if (byteLength(JSON.stringify(compact(hit))) > budget) continue;
+        emittedPaths.add(hit.source.path);
+        hydrated.push({ hit, similarity, rerankText });
         continue;
       }
-      if (!plainText(v.summary)) continue;
-      if (!matchesFocus(`${actRow.project} ${v.task_name} ${v.project_name} ${v.summary} ${v.details}`, focus)) continue;
-      const path = activityPath(actRow.event_id);
-      if (excludePaths.has(path) || emittedPaths.has(path)) continue;
-      const lines = renderEvent(v, actRow.recorded_at).split('\n');
-      const line = lines.indexOf('## 进展') + 3;
-      const hit: CompactableHit = {
-        kind: 'activity',
-        id: actRow.event_id,
-        topic: actRow.project,
-        type: 'activity',
-        summary: v.summary,
-        score: similarity,
-        source: sourceReference(path, line, line),
-        occurred_at: actRow.occurred_at,
-        recorded_at: actRow.recorded_at,
-        evidence: v.evidence,
-        stance: v.status,
-        vault_synced: !!actRow.vault_synced,
-        indexed_at: null,
-        conflict: false,
-        source_refs: v.sources,
-      };
-      if (byteLength(JSON.stringify(compact(hit))) > budget) continue;
-      emittedPaths.add(hit.source.path);
-      hydrated.push({ hit, similarity });
-      continue;
-    }
 
-    if (row.kind === 'episode') {
-      if (typesFilter) continue;
-      const epRow = epById.get(row.record_id);
-      if (!epRow || !epRow.vault_synced) continue;
-      const v = safeJsonParse<Episode>(epRow.payload);
-      const evidence = safeJsonParse<Array<{ evidence_id: string; content: string }>>(epRow.evidence_payload);
-      if (!v || !Array.isArray(evidence)) continue;
-      const cleanContext = normalizeSpace(v.context || '');
-      if (!plainText(v.title) || (cleanContext && !plainText(cleanContext))) continue;
-      if (!matchesFocus(`${v.title} ${v.context} ${v.tags.join(' ')}`, focus)) continue;
-      const path = episodeRecordPath(v, epRow.revision);
-      if (excludePaths.has(path) || emittedPaths.has(path)) continue;
-      const hit: CompactableHit = {
-        kind: 'episode',
-        id: `${v.episode_id}:r${epRow.revision}`,
-        topic: v.tags[0] || 'episode',
-        type: 'episode',
-        summary: v.title,
-        score: similarity,
-        source: sourceReference(path, 1, 1),
-        occurred_at: epRow.period_start + 'T00:00:00.000Z',
-        recorded_at: epRow.recorded_at,
-        evidence: 'derived',
-        stance: v.status,
-        vault_synced: !!epRow.vault_synced,
-        indexed_at: null,
-        conflict: false,
-        source_refs: evidence.map(item => item.evidence_id),
-        revision: epRow.revision,
-        context: v.context,
-      };
-      if (byteLength(JSON.stringify(compact(hit))) > budget) continue;
-      emittedPaths.add(hit.source.path);
-      hydrated.push({ hit, similarity });
+      if (row.kind === 'activity') {
+        if (typesFilter) continue;
+        if (!allowBroadActivity && projects.length === 0) continue;
+        if (!allowedSet.has(`activity:${row.record_id}`)) continue;
+        const actRow = actById.get(row.record_id);
+        if (!actRow) continue;
+        if (projects.length > 0 && !projects.includes(actRow.project)) continue;
+        if (fromIso && actRow.occurred_at < fromIso) continue;
+        if (actRow.occurred_at > effectiveToIso) continue;
+        const v = safeJsonParse<Activity>(actRow.payload);
+        if (!v) continue;
+        if (allowBroadActivity) {
+          if (v.evidence !== 'user_statement' && v.evidence !== 'observed_action') continue;
+        } else if (v.evidence !== 'observed_action') {
+          continue;
+        }
+        const rerankText = buildActivityRerankText(v);
+        if (!rerankText) continue;
+        if (!matchesFocus(`${actRow.project} ${v.task_name} ${v.project_name} ${v.summary} ${v.details}`, focus)) continue;
+        const path = activityPath(actRow.event_id);
+        if (excludePaths.has(path) || emittedPaths.has(path)) continue;
+        const lines = renderEvent(v, actRow.recorded_at).split('\n');
+        const line = lines.indexOf('## 进展') + 3;
+        const hit: CompactableHit = {
+          kind: 'activity',
+          id: actRow.event_id,
+          topic: actRow.project,
+          type: 'activity',
+          summary: v.summary,
+          score: similarity,
+          source: sourceReference(path, line, line),
+          occurred_at: actRow.occurred_at,
+          recorded_at: actRow.recorded_at,
+          evidence: v.evidence,
+          stance: v.status,
+          vault_synced: !!actRow.vault_synced,
+          indexed_at: null,
+          conflict: false,
+          source_refs: v.sources,
+        };
+        if (byteLength(JSON.stringify(compact(hit))) > budget) continue;
+        emittedPaths.add(hit.source.path);
+        hydrated.push({ hit, similarity, rerankText });
+        continue;
+      }
+
+      if (row.kind === 'episode') {
+        if (typesFilter) continue;
+        const epRow = epById.get(row.record_id);
+        if (!epRow || !epRow.vault_synced) continue;
+        const v = safeJsonParse<Episode>(epRow.payload);
+        const evidence = safeJsonParse<Array<{ evidence_id: string; content: string }>>(epRow.evidence_payload);
+        if (!v || !Array.isArray(evidence)) continue;
+        if (v.sensitivity && v.sensitivity !== 'normal') continue;
+        const rerankText = buildEpisodeEmbedText(v);
+        if (!rerankText) continue;
+        if (!matchesFocus(`${v.title} ${v.context} ${v.tags.join(' ')}`, focus)) continue;
+        const path = episodeRecordPath(v, epRow.revision);
+        if (excludePaths.has(path) || emittedPaths.has(path)) continue;
+        const hit: CompactableHit = {
+          kind: 'episode',
+          id: `${v.episode_id}:r${epRow.revision}`,
+          topic: v.tags[0] || 'episode',
+          type: 'episode',
+          summary: v.title,
+          score: similarity,
+          source: sourceReference(path, 1, 1),
+          occurred_at: epRow.period_start + 'T00:00:00.000Z',
+          recorded_at: epRow.recorded_at,
+          evidence: 'derived',
+          stance: v.status,
+          vault_synced: !!epRow.vault_synced,
+          indexed_at: null,
+          conflict: false,
+          source_refs: evidence.map(item => item.evidence_id),
+          revision: epRow.revision,
+          context: v.context,
+        };
+        if (byteLength(JSON.stringify(compact(hit))) > budget) continue;
+        emittedPaths.add(hit.source.path);
+        hydrated.push({ hit, similarity, rerankText });
+      }
     }
   }
 

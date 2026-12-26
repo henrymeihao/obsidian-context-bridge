@@ -1,4 +1,4 @@
-import { listDirectory, readNote, type Entry } from './read.js';
+import { listDirectory, readNote, readNoteRaw, type Entry } from './read.js';
 import { type SearchEnv } from './search.js';
 import { isGeneratedMirrorDir, isGeneratedMirrorPath, generatedMirrorSql } from './mirrors.js';
 import { upsertNoteFts, deleteNoteFts } from './notes-fts.js';
@@ -179,20 +179,24 @@ async function runSync(env: SyncEnv, fetcher: typeof fetch) {
         requests++;
         try {
           // Two copies (original and folded) must fit in one D1 row.
+          // Read the entire file in one bounded GET instead of re-downloading per 30k-char page.
           if (entry.bytes != null && entry.bytes > 500 * 1024) throw new Error('Index size limit');
-          const note = await readNote(env, entry.path, fetcher, { length: 30000 });
-          let content = note.text;
-          for (let offset = note.nextOffset; offset != null;) {
-            if (Date.now() >= deadline) throw new DOMException('Time budget', 'TimeoutError');
-            const part = await readNote(env, entry.path, fetcher, { offset, length: 30000 });
-            requests++; content += part.text; offset = part.nextOffset;
-            if (part.etag !== note.etag) throw new Error('File changed during indexing');
+          let note: Awaited<ReturnType<typeof readNoteRaw>>;
+          try {
+            note = await readNoteRaw(env, entry.path, fetcher, 500 * 1024);
+          } catch (readError) {
+            if (readError instanceof Error && readError.message.startsWith('Note or directory exceeds')) {
+              throw new Error('Index size limit');
+            }
+            throw readError;
           }
-          if (new TextEncoder().encode(content).length > 500 * 1024) throw new Error('Index size limit');
+          const content = note.text;
+          const byteLength = new TextEncoder().encode(content).length;
+          if (byteLength > 500 * 1024) throw new Error('Index size limit');
           const indexedAt = new Date().toISOString();
           await db.prepare(`INSERT INTO notes(path,content,lower_content,bytes,modified,etag,indexed_at,seen_generation) VALUES(?,?,?,?,?,?,?,?)
             ON CONFLICT(path) DO UPDATE SET content=excluded.content,lower_content=excluded.lower_content,bytes=excluded.bytes,modified=excluded.modified,etag=excluded.etag,indexed_at=excluded.indexed_at,seen_generation=excluded.seen_generation`)
-            .bind(entry.path, content, content.toLowerCase(), new TextEncoder().encode(content).length, isoTime(note.lastModified || entry.lastModified), note.etag || entry.etag || null, indexedAt, state.generation).run();
+            .bind(entry.path, content, content.toLowerCase(), byteLength, isoTime(note.lastModified || entry.lastModified), note.etag || entry.etag || null, indexedAt, state.generation).run();
           await upsertNoteFts(db, entry.path, content, indexedAt);
           state.pending.shift();
           delete state.retries[entry.path]; state.lastProgressAt = new Date().toISOString();

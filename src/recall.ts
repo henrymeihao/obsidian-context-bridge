@@ -39,7 +39,7 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
   // Parameterized literal entity gate, before each store's LIMIT. No query fan-out.
   // Use the same width/case spellings as lexical retrieval; no synonym invention.
   const focusTokens=o.focus?.flatMap(term=>candidateTerms({exact:[term.normalize('NFKC').toLowerCase()],expanded:[],groups:[],grams:[]}));
-  const focus=(body:string,title:string)=>focusTokens?` AND EXISTS (SELECT 1 FROM json_each(?) WHERE ${match(body)} OR ${match(title)})`:'';
+  const focus=(body:string,title:string,bodyLowered=false)=>focusTokens?` AND EXISTS (SELECT 1 FROM json_each(?) WHERE ${match(body,bodyLowered)} OR ${match(title)})`:'';
   const focusParams=focusTokens?[JSON.stringify(focusTokens)]:[];
   // Fold one row's text once per score evaluation, not once per token.
   const lexical=(body:string,title:string,summary:string)=>`(WITH prepared_text AS MATERIALIZED (SELECT lower(${body}) AS body,lower(${title}) AS head,lower(${summary}) AS summary)
@@ -67,15 +67,15 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
     ) SELECT * FROM activity_candidates WHERE lexical>0 ORDER BY lexical DESC,event_id LIMIT ${cap}`).bind(JSON.stringify(tokens),env.WEBDAV_ROOT,from,to,JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),...(current?execution.taskHistory?[at,at]:[at,at,at]:[]),...focusParams).all<{payload:string;event_id:string;occurred_at:string;recorded_at:string;vault_synced:number;project:string;task_id:string}>());
   mark('activity_sql',activity.results.length);
   stage='episode_sql';
-  const episodeTerms=[...new Set([o.query,...(o.wordings||[])].flatMap(term=>[term.toLowerCase(),term.normalize('NFKC').toLowerCase()]))];
   const episodeFrom=from ? from.slice(0,10) : '', episodeTo=to==='9999' ? '9999-12-31' : to.slice(0,10);
   const episodeBody="e.payload||' '||COALESCE((SELECT group_concat(json_extract(ev.value,'$.content'),' ') FROM json_each(e.evidence_payload) ev),'')";
-  const episode= o.types?.length ? {results:[]} : await readStage('episode_sql',()=>db.prepare(`SELECT e.* FROM episode_records e WHERE e.vault=? AND e.period_end>=? AND e.period_start<=?
+  const episode= o.types?.length ? {results:[]} : await readStage('episode_sql',()=>db.prepare(`WITH episode_candidates AS MATERIALIZED (
+    SELECT e.*,${lexical(episodeBody,"json_extract(e.payload,'$.title')||' '||e.tags","json_extract(e.payload,'$.title')||' '||COALESCE(json_extract(e.payload,'$.context'),'')")} AS lexical
+    FROM episode_records e WHERE e.vault=? AND e.period_end>=? AND e.period_start<=?
     AND (?='[]' OR EXISTS(SELECT 1 FROM json_each(?) WHERE instr(lower(e.tags),lower(value))>0))
-    AND EXISTS(SELECT 1 FROM json_each(?) term WHERE instr(lower(e.payload),term.value)>0 OR instr(lower(e.tags),term.value)>0 OR EXISTS (SELECT 1 FROM json_each(e.evidence_payload) ev WHERE instr(lower(json_extract(ev.value,'$.content')),term.value)>0))
     ${focus(episodeBody,"json_extract(e.payload,'$.title')")}
     ${current?`AND NOT EXISTS (SELECT 1 FROM episode_records newer WHERE newer.vault=e.vault AND newer.episode_id=e.episode_id AND newer.revision>e.revision)`:''}
-    ORDER BY e.period_start DESC,e.episode_id,e.revision DESC LIMIT ${cap}`).bind(env.WEBDAV_ROOT,episodeFrom,episodeTo,JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),JSON.stringify(episodeTerms),...focusParams).all<{episode_id:string;revision:number;capture_id:string;payload:string;evidence_payload:string;period_start:string;period_end:string;recorded_at:string;vault_synced:number}>());
+    ) SELECT * FROM episode_candidates WHERE lexical>0 ORDER BY lexical DESC,period_start DESC,episode_id,revision DESC LIMIT ${cap}`).bind(JSON.stringify(tokens),env.WEBDAV_ROOT,episodeFrom,episodeTo,JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),...focusParams).all<{episode_id:string;revision:number;capture_id:string;payload:string;evidence_payload:string;period_start:string;period_end:string;recorded_at:string;vault_synced:number}>());
   stage='freshness_sql';
   const freshness=await readStage('freshness_sql',()=>indexStatus(env),[]),root=freshness.root;
   mark('freshness_sql',2);
@@ -93,14 +93,15 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
    const fromNotes=ftsMatch
     ?'FROM notes_fts JOIN notes ON notes.path=notes_fts.path WHERE notes_fts.atoms MATCH ? AND '
     :'FROM notes WHERE ';
+   const noteLowerExpr="CASE WHEN notes.lower_content='' THEN lower(notes.content) ELSE notes.lower_content END";
    const sql=`WITH candidates AS MATERIALIZED (
     SELECT notes.path,notes.modified,notes.indexed_at,substr(notes.content,1,${previewChars}) ${previewChars?`|| ' ' || CASE WHEN instr(notes.lower_content,'phase')>0 THEN substr(notes.content,instr(notes.lower_content,'phase'),20) ELSE '' END || ' ' || CASE WHEN instr(notes.lower_content,'stage')>0 THEN substr(notes.content,instr(notes.lower_content,'stage'),20) ELSE '' END`:''} AS preview,
-    (WITH prepared_note AS MATERIALIZED (SELECT CASE WHEN notes.lower_content='' THEN lower(notes.content) ELSE notes.lower_content END AS body,lower(notes.path) AS head)
+    (WITH prepared_note AS MATERIALIZED (SELECT ${noteLowerExpr} AS body,lower(notes.path) AS head)
       SELECT json_object('score',COALESCE(SUM((CASE WHEN ${match('prepared_note.head',true)} THEN 16 ELSE 1 END)*json_extract(value,'$.weight')),0),
       'matched',COALESCE(group_concat(json_extract(value,'$.term'),char(10)),'')) FROM prepared_note CROSS JOIN json_each(?) WHERE ${match('prepared_note.body',true)} OR ${match('prepared_note.head',true)}) AS evidence
-    ${fromNotes}${noteTimeSql}(?='[]' OR EXISTS (SELECT 1 FROM json_each(?) WHERE instr(lower(notes.path),value)>0 OR instr(lower(notes.content),value)>0))
+    ${fromNotes}${noteTimeSql}(?='[]' OR EXISTS (SELECT 1 FROM json_each(?) WHERE instr(lower(notes.path),value)>0 OR instr(${noteLowerExpr},value)>0))
     AND NOT ${mirrorSql}
-    ${focus('notes.content','notes.path')}
+    ${focus(noteLowerExpr,'notes.path',true)}
     ) SELECT path,modified,indexed_at,preview,json_extract(evidence,'$.matched') AS matched,json_extract(evidence,'$.score') AS lexical
     FROM candidates WHERE lexical>0 ORDER BY lexical DESC,path LIMIT ${cap}`;
    const params=[JSON.stringify(tokens),...(ftsMatch?[ftsMatch]:[]),...noteTimeParams,JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),...focusParams];
@@ -161,7 +162,7 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
     hits.push({kind:'episode',id:`${v.episode_id}:r${r.revision}`,topic:v.tags[0]||'episode',type:'episode',summary:v.title,score:base,source:sourceReference(path,1,1),occurred_at:r.period_start+'T00:00:00.000Z',recorded_at:r.recorded_at,evidence:'derived',stance:v.status,vault_synced:!!r.vault_synced,indexed_at:null,conflict:false,source_refs:evidence.map(item=>item.evidence_id),revision:r.revision,context:v.context});
   }
   const noteHeads=notes.results.map(n=>normalizeRecallText(n.path));
-  const titleGrams=terms.grams.map(term=>({term,weight:100/(1+noteHeads.filter(head=>head.includes(term)).length)}));
+  const titleGrams=cueTerms.map(term=>({term,weight:100/(1+noteHeads.filter(head=>head.includes(term)).length)}));
   for(const [i,n] of notes.results.slice(0,candidateLimit).entries()){
     const body=normalizeRecallText(n.preview+'\n'+n.matched);
     const base=scoreText.normalized(body,noteHeads[i]);if(!base)continue;

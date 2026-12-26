@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { authorization, noteUrl, type ReadEnv } from './read.js';
+import { assertStrongEtag, authorization, noteUrl, wwwAuthenticateScope, type ReadEnv } from './read.js';
 import { bytes } from './append.js';
 
 export const IDEA_SCOPE = 'context:append:inspiration';
@@ -50,8 +50,7 @@ export async function captureIdea(env: ReadEnv, input: z.input<typeof schema>, f
       return result('already_recorded');
     }
     if (text.includes(`:${content} -->`)) return result('duplicate_content');
-    const tag = res.headers.get('etag');
-    if (!create && (!tag || !/^(?:"[^"\s]+"|[a-zA-Z0-9_+/=.-]+)$/.test(tag))) throw Error('Unsafe validator');
+    const tag = create ? null : assertStrongEtag(res.headers.get('etag'), 'Unsafe validator');
     const headings = [...text.matchAll(/^## (.+)$/gm)];
     const matches = headings.filter(h => [normalize(plain(title)), normalize(title)].includes(normalize(h[1])));
     if (matches.length > 1) throw Error('Ambiguous heading');
@@ -81,6 +80,7 @@ export async function captureIdea(env: ReadEnv, input: z.input<typeof schema>, f
 export function registerIdeas(server: McpServer, env: ReadEnv, scopes: string[]) {
   if (env.ACCESS_MODE !== 'vault') return;
   server.registerTool('capture_inspiration', {
+    title: 'Capture Inspiration',
     description: `保存灵感、选题或产品想法到 ${ideaPath(env)} only. With owner authorization, first read this note and sibling 灵感池.md if present and check prior work. Skip repeats, reuse the exact existing title for new evidence, separate AI proposals from user thoughts. Provide a short source reference, no private third-party data or credentials. Retry with identical record_id and payload. Only vault_synced=true confirms storage. No task creation.`,
     inputSchema: schema,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -88,7 +88,7 @@ export function registerIdeas(server: McpServer, env: ReadEnv, scopes: string[])
   }, async input => {
     if (!scopes.includes(IDEA_SCOPE)) return {
       isError:true, content:[{type:'text',text:`Reconnect and approve ${IDEA_SCOPE}.`}],
-      _meta:{'mcp/www_authenticate':[`Bearer error="insufficient_scope", scope="context:read ${IDEA_SCOPE}"`]},
+      _meta:{'mcp/www_authenticate':[wwwAuthenticateScope(env, ['context:read', IDEA_SCOPE])]},
     };
     try {
       return {content:[{type:'text',text:JSON.stringify(await captureIdea(env,input))}]};

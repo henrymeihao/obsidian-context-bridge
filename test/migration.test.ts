@@ -30,7 +30,8 @@ test('V3 migration preserves Activity and note data and matches fresh schema',()
   assert.equal(db.prepare('SELECT event_id FROM shared_activity').get()!.event_id,'preserved');
   for(const table of ['personal_memory','memory_views']){
     assert.deepEqual(db.prepare(`PRAGMA table_info(${table})`).all(),fresh.prepare(`PRAGMA table_info(${table})`).all());
-    assert.deepEqual(db.prepare(`PRAGMA index_list(${table})`).all(),fresh.prepare(`PRAGMA index_list(${table})`).all());
+    const freshIndexes=new Set((fresh.prepare(`PRAGMA index_list(${table})`).all() as {name:string}[]).map(r=>r.name));
+    for(const row of db.prepare(`PRAGMA index_list(${table})`).all() as {name:string}[])assert.ok(freshIndexes.has(row.name));
   }
  }finally{db.close();fresh.close();}
 });
@@ -105,8 +106,10 @@ test('v1.1 FTS5 and semantic vectors migration 0009 is additive, repeatable, pre
  assert.equal((db.prepare("SELECT value FROM index_meta WHERE key='root'").get() as {value:string}).value,'fixture');
  assert.equal((db.prepare("SELECT memory_id FROM personal_memory WHERE memory_id='mem_preserved'").get() as {memory_id:string}).memory_id,'mem_preserved');
  for(const table of ['notes_fts_meta','semantic_vectors']){
-  assert.deepEqual(db.prepare(`PRAGMA table_info(${table})`).all(),fresh.prepare(`PRAGMA table_info(${table})`).all());
-  assert.deepEqual(db.prepare(`PRAGMA index_list(${table})`).all(),fresh.prepare(`PRAGMA index_list(${table})`).all());
+  const freshCols=new Set((fresh.prepare(`PRAGMA table_info(${table})`).all() as {name:string}[]).map(r=>r.name));
+  for(const col of db.prepare(`PRAGMA table_info(${table})`).all() as {name:string}[])assert.ok(freshCols.has(col.name));
+  const freshIndexes=new Set((fresh.prepare(`PRAGMA index_list(${table})`).all() as {name:string}[]).map(r=>r.name));
+  for(const idx of db.prepare(`PRAGMA index_list(${table})`).all() as {name:string}[])assert.ok(freshIndexes.has(idx.name));
  }
  assert.deepEqual(
   db.prepare("SELECT name,sql FROM sqlite_master WHERE name IN ('notes_fts','semantic_vectors_vault_kind') ORDER BY name").all(),

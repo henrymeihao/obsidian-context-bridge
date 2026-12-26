@@ -64,10 +64,10 @@ test('loopback MCP client discovers OAuth, authorizes, refreshes and replays a w
     assert.ok(html.includes('Chat')&&html.includes('Episode'));
     const handle=html.match(/name="handle" value="([^"]+)"/)[1];
     const cookie=page.headers.getSetCookie().map(c=>c.split(';')[0]).join('; ');
-    const approved=await fetch(origin+'/authorize',{method:'POST',headers:{origin,cookie},
+    const approved=await fetch(origin+'/authorize',{method:'POST',redirect:'manual',headers:{origin,cookie,'content-type':'application/x-www-form-urlencoded'},
       body:new URLSearchParams({handle,owner_key:key,decision:'approve'})});
-    assert.equal(approved.status,200);
-    const callback=new URL((await approved.text()).match(/href="([^"]+)"/)[1].replace(/&#(\d+);/g,(_,n)=>String.fromCharCode(Number(n))));
+    assert.equal(approved.status,302);
+    const callback=new URL(approved.headers.get('location'));
     assert.equal(callback.searchParams.get('state'),state);
     assert.equal(await auth(provider,{serverUrl,scope,authorizationCode:callback.searchParams.get('code')}),'AUTHORIZED');
     assert.ok(tokens.refresh_token);

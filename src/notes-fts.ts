@@ -24,6 +24,11 @@ export function isMissingFtsTableError(error: unknown): boolean {
   return /no such table:\s*notes_fts(?:_meta)?/i.test(message);
 }
 
+function isMissingFtsRowidColumnError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return /no such column:\s*fts_rowid|has no column named\s*fts_rowid/i.test(message);
+}
+
 function extractAtoms(text: string, atoms: Set<string>): boolean {
   let overflow = false;
   for (const ch of text) {
@@ -218,28 +223,77 @@ export async function upsertNoteFts(
 ): Promise<void> {
   const atoms = noteAtoms(path, content);
   try {
-    await runStatements(db, [
-      db.prepare('DELETE FROM notes_fts WHERE path=?').bind(path),
+    const existing = await db.prepare('SELECT fts_rowid FROM notes_fts_meta WHERE path=?')
+      .bind(path)
+      .first<{ fts_rowid: number | null }>();
+    const statements: D1PreparedStatement[] = [];
+    if (existing) {
+      if (existing.fts_rowid != null) {
+        statements.push(db.prepare('DELETE FROM notes_fts WHERE rowid=?').bind(existing.fts_rowid));
+      } else {
+        statements.push(db.prepare('DELETE FROM notes_fts WHERE path=?').bind(path));
+      }
+    }
+    statements.push(
       db.prepare('INSERT INTO notes_fts(path,atoms) VALUES(?,?)').bind(path, atoms),
       db.prepare(
-        `INSERT INTO notes_fts_meta(path,indexed_at,normalizer) VALUES(?,?,?)
-         ON CONFLICT(path) DO UPDATE SET indexed_at=excluded.indexed_at,normalizer=excluded.normalizer`,
+        `INSERT INTO notes_fts_meta(path,indexed_at,normalizer,fts_rowid) VALUES(?,?,?,last_insert_rowid())
+         ON CONFLICT(path) DO UPDATE SET indexed_at=excluded.indexed_at,normalizer=excluded.normalizer,fts_rowid=excluded.fts_rowid`,
       ).bind(path, indexedAt, NOTES_FTS_NORMALIZER),
-    ]);
+    );
+    await runStatements(db, statements);
   } catch (error) {
     if (isMissingFtsTableError(error)) return;
+    if (isMissingFtsRowidColumnError(error)) {
+      try {
+        await runStatements(db, [
+          db.prepare('DELETE FROM notes_fts WHERE path=?').bind(path),
+          db.prepare('INSERT INTO notes_fts(path,atoms) VALUES(?,?)').bind(path, atoms),
+          db.prepare(
+            `INSERT INTO notes_fts_meta(path,indexed_at,normalizer) VALUES(?,?,?)
+             ON CONFLICT(path) DO UPDATE SET indexed_at=excluded.indexed_at,normalizer=excluded.normalizer`,
+          ).bind(path, indexedAt, NOTES_FTS_NORMALIZER),
+        ]);
+        return;
+      } catch (fallbackError) {
+        if (isMissingFtsTableError(fallbackError)) return;
+        throw fallbackError;
+      }
+    }
     throw error;
   }
 }
 
 export async function deleteNoteFts(db: D1Database, path: string): Promise<void> {
   try {
+    const existing = await db.prepare('SELECT fts_rowid FROM notes_fts_meta WHERE path=?')
+      .bind(path)
+      .first<{ fts_rowid: number | null }>();
+    if (existing?.fts_rowid != null) {
+      await runStatements(db, [
+        db.prepare('DELETE FROM notes_fts WHERE rowid=?').bind(existing.fts_rowid),
+        db.prepare('DELETE FROM notes_fts_meta WHERE path=?').bind(path),
+      ]);
+      return;
+    }
     await runStatements(db, [
       db.prepare('DELETE FROM notes_fts WHERE path=?').bind(path),
       db.prepare('DELETE FROM notes_fts_meta WHERE path=?').bind(path),
     ]);
   } catch (error) {
     if (isMissingFtsTableError(error)) return;
+    if (isMissingFtsRowidColumnError(error)) {
+      try {
+        await runStatements(db, [
+          db.prepare('DELETE FROM notes_fts WHERE path=?').bind(path),
+          db.prepare('DELETE FROM notes_fts_meta WHERE path=?').bind(path),
+        ]);
+        return;
+      } catch (fallbackError) {
+        if (isMissingFtsTableError(fallbackError)) return;
+        throw fallbackError;
+      }
+    }
     throw error;
   }
 }

@@ -263,9 +263,9 @@ test('backfillNotesFtsBatch skips mirrors, prunes orphans/mirrors, reindexes sta
   // Seed an orphan FTS row and a mirror FTS row to verify pruning.
   await upsertNoteFts(f.env.SEARCH_DB, 'deleted/orphan.md', 'orphan text', '2026-01-01T00:00:00Z');
   await upsertNoteFts(f.env.SEARCH_DB, 'Agent共享/Chat Archive/2026/01/conv-1.md', 'mirror text', '2026-01-01T00:00:00Z');
-  // Seed a row with an outdated normalizer.
+  // Seed a row with an outdated normalizer (and pre-0010 NULL fts_rowid).
   f.sql.prepare("INSERT INTO notes_fts(path,atoms) VALUES('travel/202504琥珀岛.md','old')").run();
-  f.sql.prepare("INSERT INTO notes_fts_meta VALUES('travel/202504琥珀岛.md','2026-01-15T00:00:00Z','v0-old')").run();
+  f.sql.prepare("INSERT INTO notes_fts_meta(path,indexed_at,normalizer) VALUES('travel/202504琥珀岛.md','2026-01-15T00:00:00Z','v0-old')").run();
 
   const statusBefore = await indexStatus(f.env);
   assert.equal(statusBefore.ftsReady, false);

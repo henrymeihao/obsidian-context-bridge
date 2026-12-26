@@ -1,15 +1,18 @@
 import { z } from 'zod';
+import { assertStrongEtag } from './read.js';
+import { hasDisallowedMultilineControl } from './sanitize.js';
 import type { SearchEnv } from './search.js';
 import { request, textBody, immutableFile } from './activity.js';
 
 export const MEMORY_SCOPE = 'context:write:memory';
 export const MEMORY_ROOT = 'Agent共享/个人记忆';
 const id = z.string().regex(/^[a-zA-Z0-9_-]{8,100}$/);
-const line = (max:number) => z.string().trim().min(1).max(max).refine(s=>!/[\x00-\x1f]/.test(s));
+const line = (max:number) => z.string().trim().min(1).max(max).refine(s=>!/[\x00-\x1f\x7f]/.test(s));
+const multiline = (max:number) => z.string().trim().max(max).refine(s=>!hasDisallowedMultilineControl(s));
 export const memoryTypes = z.enum(['identity','preference','decision','experience','exploration','working_state']);
 export const memorySchema = z.object({
   memory_id:id, topic:z.string().regex(/^[a-z0-9][a-z0-9_-]{1,79}$/), type:memoryTypes,
-  summary:line(1000).describe('Compact personal conclusion or current exploration state. Explicitly retain uncertainty; do not turn consideration into a decision.'), context:z.string().trim().max(4000).default('').describe('Saved situation: relevant background, user-expressed feelings/reasons, viewpoint changes, current conclusion and unresolved questions. Attribute speakers; preserve brief authorized exact quotes and real source references where useful. Omit unknowns instead of inventing them; no full chat transcripts.'),
+  summary:line(1000).describe('Compact personal conclusion or current exploration state. Explicitly retain uncertainty; do not turn consideration into a decision.'), context:multiline(4000).default('').describe('Saved situation: relevant background, user-expressed feelings/reasons, viewpoint changes, current conclusion and unresolved questions. Attribute speakers; preserve brief authorized exact quotes and real source references where useful. Omit unknowns instead of inventing them; no full chat transcripts.'),
   agent:line(60), session_ref:line(1000), source_refs:z.array(line(1000)).min(1).max(12),
   evidence:z.enum(['user_statement','observed_action','assistant_proposal','inference']),
   stance:z.enum(['confirmed','considering','proposed','tentative']),
@@ -62,7 +65,7 @@ async function failure(env:SearchEnv,row:MemoryRow,error:unknown) {
 export async function refreshMemoryTopic(env:SearchEnv,topic:string,fetcher:typeof fetch=fetch) {
   const db=memoryDB(env),path=`${MEMORY_ROOT}/主题/${topic}.md`;
   const old=await request(env,path,{},fetcher);let text:string|null=null,tag:string|null=null;
-  if(old.status===200){text=await textBody(old);tag=old.headers.get('etag');if(!tag||tag.startsWith('W/'))throw new Error('Memory view requires strong ETag.');}
+  if(old.status===200){text=await textBody(old);tag=assertStrongEtag(old.headers.get('etag'),'Memory view requires strong ETag.');}
   else{await old.body?.cancel();if(old.status!==404)throw new Error('Memory view unavailable.');}
   const prevRow=await db.prepare('SELECT content,sync_error FROM memory_views WHERE vault=? AND topic=?').bind(env.WEBDAV_ROOT,topic).first<{content:string;sync_error:string|null}>();
   const previous=prevRow?.content??null;
@@ -127,13 +130,37 @@ export async function syncMemories(env:SearchEnv,fetcher:typeof fetch=fetch) {
   const pending=await db.prepare('SELECT * FROM personal_memory WHERE vault=? AND vault_synced=0 AND retry_after<=? ORDER BY retry_after,recorded_at LIMIT 5').bind(env.WEBDAV_ROOT,Date.now()).all<MemoryRow>();
   if(pending.results.length)await directories(env,fetcher);
   for(const row of pending.results)try{await mirror(env,row,fetcher);}catch(error){await failure(env,row,error);}
+  const nowIso=new Date().toISOString();
+  const stats=await db.prepare(
+    "SELECT COUNT(*) AS n, MAX(recorded_at) AS latest, SUM(vault_synced) AS synced, COUNT(DISTINCT topic) AS topic_count, "
+    +"COALESCE(SUM(CASE WHEN json_extract(payload,'$.valid_from')<=? AND (json_extract(payload,'$.valid_until') IS NULL OR json_extract(payload,'$.valid_until')>?) THEN 1 ELSE 0 END), 0) AS active "
+    +'FROM personal_memory WHERE vault=?',
+  ).bind(nowIso,nowIso,env.WEBDAV_ROOT).first<{n:number;latest:string|null;synced:number|null;topic_count:number;active:number}>();
+  if(!stats?.n){
+    const unresolvedEmpty=await db.prepare('SELECT 1 FROM memory_views WHERE vault=? AND sync_error IS NOT NULL LIMIT 1').bind(env.WEBDAV_ROOT).first();
+    if(unresolvedEmpty)throw new Error('Memory topic views need retry or conflict review.');
+    return;
+  }
+  const revision=JSON.stringify({n:stats.n,latest:stats.latest,synced:stats.synced,topics:stats.topic_count,active:stats.active});
+  const revKey='memory_view_revision:'+env.WEBDAV_ROOT;
+  const cursorKey='memory_view_cursor:'+env.WEBDAV_ROOT;
+  const [metaRows,viewStats]=await Promise.all([
+    db.prepare('SELECT key,value FROM index_meta WHERE key IN (?,?)').bind(revKey,cursorKey).all<{key:string;value:string}>(),
+    db.prepare('SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN sync_error IS NOT NULL THEN 1 ELSE 0 END),0) AS errors FROM memory_views WHERE vault=?').bind(env.WEBDAV_ROOT).first<{total:number;errors:number}>(),
+  ]);
+  const meta=Object.fromEntries(metaRows.results.map(r=>[r.key,r.value]));
+  const hasErrors=Number(viewStats?.errors??0)>0;
+  const missingViews=Number(viewStats?.total??0)<Number(stats.topic_count);
+  if(!pending.results.length && !hasErrors && !missingViews && meta[revKey]===revision){
+    return;
+  }
   const topics=await db.prepare('SELECT DISTINCT topic FROM personal_memory WHERE vault=? ORDER BY topic').bind(env.WEBDAV_ROOT).all<{topic:string}>();
   // Round-robin topic views so an old manual conflict cannot starve other topics.
   if(topics.results.length){
-    const key='memory_view_cursor:'+env.WEBDAV_ROOT;
-    const cursorRaw=await db.prepare('SELECT value FROM index_meta WHERE key=?').bind(key).first<string>('value');
-    const cursor=Number(cursorRaw||0);
-    for(let i=0;i<Math.min(3,topics.results.length);i++){
+    const cursorRaw=meta[cursorKey];
+    const cursor=Number(cursorRaw||0)%topics.results.length;
+    const count=Math.min(3,topics.results.length);
+    for(let i=0;i<count;i++){
       const topic=topics.results[(cursor+i)%topics.results.length].topic;
       let error:string|null=null;
       try{
@@ -145,7 +172,14 @@ export async function syncMemories(env:SearchEnv,fetcher:typeof fetch=fetch) {
         .bind(env.WEBDAV_ROOT,topic,error).run();
     }
     const nextCursor=String((cursor+3)%topics.results.length);
-    if(cursorRaw!==nextCursor)await db.prepare('INSERT OR REPLACE INTO index_meta(key,value) VALUES(?,?)').bind(key,nextCursor).run();
+    if(cursorRaw!==nextCursor)await db.prepare('INSERT OR REPLACE INTO index_meta(key,value) VALUES(?,?)').bind(cursorKey,nextCursor).run();
+    const cycleComplete=topics.results.length<=3 || cursor+count>=topics.results.length;
+    const unresolvedNow=await db.prepare('SELECT 1 FROM memory_views WHERE vault=? AND sync_error IS NOT NULL LIMIT 1').bind(env.WEBDAV_ROOT).first();
+    if(unresolvedNow)throw new Error('Memory topic views need retry or conflict review.');
+    if(cycleComplete && meta[revKey]!==revision){
+      await db.prepare('INSERT OR REPLACE INTO index_meta(key,value) VALUES(?,?)').bind(revKey,revision).run();
+    }
+    return;
   }
   // A healthy batch must not clear failures in topics awaiting their next turn.
   const unresolved=await db.prepare('SELECT 1 FROM memory_views WHERE vault=? AND sync_error IS NOT NULL LIMIT 1').bind(env.WEBDAV_ROOT).first();

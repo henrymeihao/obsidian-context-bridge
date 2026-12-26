@@ -4,6 +4,9 @@ import { safeParts, type ReadEnv } from './read.js';
 import { retryOnBusy } from './read-diagnostics.js';
 import { generatedMirrorSql } from './mirrors.js';
 import { buildLiteralFtsMatch, isMissingFtsTableError, NOTES_FTS_NORMALIZER } from './notes-fts.js';
+import { sanitizeUntrustedText } from './sanitize.js';
+
+const MAX_REGEX_SCAN_BYTES = 2 * 1024 * 1024;
 
 export interface SearchEnv extends ReadEnv { SEARCH_DB?: D1Database }
 export interface SearchOptions {
@@ -36,8 +39,8 @@ export function compileGlob(glob?: string) {
 export function sourceReference(path: string, startLine: number, endLine: number) {
   return { path, startLine, endLine, citation: `【${path}:L${startLine}${endLine === startLine ? '' : '-L' + endLine}】` };
 }
-export function findLines(note: IndexedNote, options: SearchOptions, afterLine = 0, maxHits = 50) {
-  const matcher = compileQuery(options.query, options.regex, options.caseSensitive);
+export function findLines(note: IndexedNote, options: SearchOptions, afterLine = 0, maxHits = 50, compiledMatcher?: ReturnType<typeof compileQuery>) {
+  const matcher = compiledMatcher ?? compileQuery(options.query, options.regex, options.caseSensitive);
   const lines = note.content.replace(/\r\n?/g, '\n').split('\n');
   const context = options.contextLines ?? 2;
   const hits = [];
@@ -52,8 +55,8 @@ export function findLines(note: IndexedNote, options: SearchOptions, afterLine =
     const end = Math.min(lines[i].length, Math.max(begin + 1200, matchStart + Math.min(matchLength, 600)));
     hits.push({
       path: note.path, lineNumber: i + 1, column: matchStart + 1,
-      text: lines[i].slice(begin, end), textColumnStart: begin + 1, lineTruncated: begin > 0 || end < lines[i].length,
-      context: lines.slice(from, to + 1).map((text, n) => ({ lineNumber: from + n + 1, text: from + n === i ? text.slice(begin, end) : text.slice(0, 500) })),
+      text: sanitizeUntrustedText(lines[i].slice(begin, end)), textColumnStart: begin + 1, lineTruncated: begin > 0 || end < lines[i].length,
+      context: lines.slice(from, to + 1).map((text, n) => ({ lineNumber: from + n + 1, text: sanitizeUntrustedText(from + n === i ? text.slice(begin, end) : text.slice(0, 500)) })),
       source: sourceReference(note.path, i + 1, i + 1), indexedAt: note.indexed_at, sourceModified: note.modified, etag: note.etag,
     });
   }
@@ -169,11 +172,12 @@ export async function searchContent(env: SearchEnv, options: SearchOptions) {
   if (!env.SEARCH_DB || env.ACCESS_MODE !== 'vault') throw new Error('Note full-text index is not configured.');
   const path = options.path || '';
   safeParts(path, true);
-  compileQuery(options.query, options.regex, options.caseSensitive);
+  const compiledMatcher = compileQuery(options.query, options.regex, options.caseSensitive);
   const glob = compileGlob(options.glob);
   const limit = options.limit ?? 30, contextLines = options.contextLines ?? 2;
   if (!Number.isInteger(limit) || limit < 1 || limit > 100 || !Number.isInteger(contextLines) || contextLines < 0 || contextLines > 5) throw new Error('Note search parameters are invalid.');
   const db = env.SEARCH_DB;
+  const mirrorSql = generatedMirrorSql('notes.path');
   let root: string | null = null;
   let hasFts = false;
   try {
@@ -197,7 +201,8 @@ export async function searchContent(env: SearchEnv, options: SearchOptions) {
         db.prepare(
           `SELECT COUNT(*) AS total,
             COALESCE(SUM(CASE WHEN m.path IS NOT NULL AND m.indexed_at = notes.indexed_at AND m.normalizer = ? THEN 1 ELSE 0 END), 0) AS indexed
-            FROM notes LEFT JOIN notes_fts_meta m ON m.path = notes.path`,
+            FROM notes LEFT JOIN notes_fts_meta m ON m.path = notes.path
+            WHERE NOT ${mirrorSql}`,
         ).bind(NOTES_FTS_NORMALIZER).first<{ total: number; indexed: number }>(),
       );
       if (coverage && coverage.total > 0 && coverage.indexed === coverage.total) {
@@ -218,9 +223,9 @@ export async function searchContent(env: SearchEnv, options: SearchOptions) {
     } catch { throw new Error('Note search cursor is invalid.'); }
   }
   const hits: ReturnType<typeof findLines> = [];
-  let scannedFiles = 0, exhausted = false, lastPath = afterPath, lastLine = afterLine;
-  for (let batch = 0; batch < 20 && hits.length < limit; batch++) {
-    const conditions = ['path >= ?'];
+  let scannedFiles = 0, scannedRegexBytes = 0, regexBudgetExhausted = false, exhausted = false, lastPath = afterPath, lastLine = afterLine;
+  for (let batch = 0; batch < 20 && hits.length < limit && !regexBudgetExhausted; batch++) {
+    const conditions = ['path >= ?', `NOT ${mirrorSql}`];
     const params: (string | number)[] = [afterPath];
     if (path) { conditions.push('(path = ? OR instr(path,?) = 1)'); params.push(path, path + '/'); }
     if (!options.regex) {
@@ -236,13 +241,17 @@ export async function searchContent(env: SearchEnv, options: SearchOptions) {
     for (const note of rows.results) {
       scannedFiles++;
       if (!glob || glob.test(note.path)) {
-        const matches = findLines(note, { ...options, contextLines }, note.path === afterPath ? afterLine : 0, limit - hits.length);
+        const matches = findLines(note, { ...options, contextLines }, note.path === afterPath ? afterLine : 0, limit - hits.length, compiledMatcher);
         hits.push(...matches);
         if (hits.length === limit) { lastPath = note.path; lastLine = matches.at(-1)!.lineNumber; break; }
       }
       lastPath = note.path; lastLine = note.content.replace(/\r\n?/g, '\n').split('\n').length;
+      if (options.regex) {
+        scannedRegexBytes += note.content.length;
+        if (scannedRegexBytes >= MAX_REGEX_SCAN_BYTES) { regexBudgetExhausted = true; break; }
+      }
     }
-    if (hits.length === limit) break;
+    if (hits.length === limit || regexBudgetExhausted) break;
     if (rows.results.length < 20) { exhausted = true; break; }
     afterPath = lastPath + '\u0001'; afterLine = 0;
   }

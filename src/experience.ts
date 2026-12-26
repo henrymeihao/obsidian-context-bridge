@@ -1,12 +1,14 @@
 import { z } from 'zod';
+import { hasDisallowedMultilineControl, isSafeHttpUrl } from './sanitize.js';
 
 const MAX_SNAPSHOT_EVIDENCE = 20;
 const evidenceId = z.string().regex(/^ev_[A-Za-z0-9_-]{5,97}$/);
 const episodeId = z.string().regex(/^ep_[A-Za-z0-9_-]{5,97}$/);
 const captureId = z.string().regex(/^cap_[A-Za-z0-9_-]{4,96}$/);
 const slug = z.string().regex(/^[a-z0-9][a-z0-9_-]{1,79}$/);
-const text = (max: number) => z.string().trim().min(1).max(max);
-const line = (max: number) => text(max).refine(value => !/[\r\n\x00-\x1f]/.test(value), 'Expected a single line.');
+const text = (max: number) => z.string().trim().min(1).max(max).refine(value => !hasDisallowedMultilineControl(value), 'Disallowed control character.');
+const multilineOptional = (max: number) => z.string().trim().max(max).refine(value => !hasDisallowedMultilineControl(value), 'Disallowed control character.');
+const line = (max: number) => text(max).refine(value => !/[\r\n\x00-\x1f\x7f]/.test(value), 'Expected a single line.');
 const dateTime = z.string().datetime({ offset: true });
 const dateOnly = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(value => {
   const date = new Date(value + 'T00:00:00.000Z');
@@ -29,7 +31,7 @@ export const evidenceSchema = z.object({
     message_id: line(120).optional(),
     conversation_id: line(200).optional(),
     message_range: line(200).optional(),
-    source_uri: z.string().url().max(2000).optional(),
+    source_uri: z.string().url().max(2000).refine(isSafeHttpUrl, 'source_uri must use http:// or https://.').optional(),
     source_window: line(300).optional(),
   }).strict().superRefine((source, ctx) => {
     if (!source.conversation_id && !source.message_range && !source.source_uri && !source.source_window) {
@@ -74,7 +76,7 @@ export const episodeSchema = z.object({
   title: line(160),
   period: z.object({ start: dateOnly, end: dateOnly }).strict(),
   status: z.enum(['emerging', 'ongoing', 'resolved', 'dormant']),
-  context: z.string().trim().max(3000).default(''),
+  context: multilineOptional(3000).default(''),
   events: z.array(line(1000)).max(30).default([]),
   thoughts: z.array(line(1000)).max(30).default([]),
   emotions: z.array(line(200)).max(20).default([]),
@@ -83,6 +85,7 @@ export const episodeSchema = z.object({
   changes: z.array(line(1000)).max(30).default([]),
   evidence_refs: z.array(evidenceId).min(1).max(MAX_SNAPSHOT_EVIDENCE),
   tags: z.array(slug).max(12).default([]),
+  sensitivity: z.enum(['normal', 'sensitive', 'third_party']).default('normal'),
 }).strict().superRefine((episode, ctx) => {
   if (episode.period.end < episode.period.start) {
     ctx.addIssue({ code: 'custom', message: 'Episode period.end must not precede period.start.' });

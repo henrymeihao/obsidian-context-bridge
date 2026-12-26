@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { authorization, noteUrl, safeParts, type ReadEnv } from './read.js';
+import { assertStrongEtag, authorization, noteUrl, safeParts, wwwAuthenticateScope, type ReadEnv } from './read.js';
+import { hasDisallowedMultilineControl } from './sanitize.js';
 import type { SearchEnv } from './search.js';
 import { bytes } from './append.js';
 
@@ -24,7 +25,7 @@ const base = {
   id, operation_id: z.string().regex(/^[a-zA-Z0-9_-]{8,100}$/),
   expected_etag: z.string().min(1).max(256),
 };
-const validText = z.string().max(65536).refine(t=>!t.includes('\0') && t.trim().length>0);
+const validText = z.string().max(65536).refine(t=>!hasDisallowedMultilineControl(t) && t.trim().length>0);
 const append = z.object({...base, content:validText}).strict();
 const patch = z.object({...base, old_text:validText, new_text:validText}).strict();
 const encoder = new TextEncoder();
@@ -56,8 +57,7 @@ export async function writeDocument(env:SearchEnv, scopes:string[], kind:'append
       return {etag:'*',text:''};
     }
     const text = new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(await bytes(res));
-    const etag = res.headers.get('etag');
-    if (!etag || !/^(?:"[^"\s]+"|[a-zA-Z0-9_+/=.-]+)$/.test(etag)) throw Error('Invalid document version');
+    const etag = assertStrongEtag(res.headers.get('etag'), 'Invalid document version');
     return {etag,text};
   }
   const success = (status:string)=>({...doc,status,operation_id:data.operation_id,vault_synced:true});
@@ -107,12 +107,14 @@ export function registerDocuments(server:McpServer,env:SearchEnv,scopes:string[]
   const enabled = scopes.includes(DOCUMENT_SCOPE) && scopes.includes('context:read');
   const result = (obj:unknown)=>({content:[{type:'text' as const,text:JSON.stringify(obj)}]});
   server.registerTool('list_writable_documents',{
+    title:'List Writable Documents',
     description:'List configured XHS documents. Read live with read_context before use. Check can_write before changes.',
-    annotations:{readOnlyHint:true},
+    inputSchema:z.strictObject({}),
+    annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false},
   },async()=>result({documents:allowed,can_write:enabled,scope:DOCUMENT_SCOPE}));
   const call = async (kind:'patch'|'append',input:unknown) => {
     if (!enabled) return {...result({error:'Reconnect for '+DOCUMENT_SCOPE}),isError:true,
-      _meta:{'mcp/www_authenticate':[`Bearer error="insufficient_scope", scope="context:read ${DOCUMENT_SCOPE}"`]}};
+      _meta:{'mcp/www_authenticate':[wwwAuthenticateScope(env,['context:read',DOCUMENT_SCOPE])]}};
     try { return result(await writeDocument(env,scopes,kind,input)); }
     catch (e) {
       const reason = e instanceof Error && ['Version conflict','Operation ID conflict','Expected a unique partial match','No change or size exceeded'].includes(e.message)
@@ -123,11 +125,13 @@ export function registerDocuments(server:McpServer,env:SearchEnv,scopes:string[]
   const meta = {securitySchemes:[{type:'oauth2',scopes:['context:read',DOCUMENT_SCOPE]}]};
   const rules = ' Use only with owner authorization. Read live first. Send exact expected_etag and unique operation_id. Retry identical payload only. On conflict reread and preserve human changes. No arbitrary paths.';
   server.registerTool('append_document',{
+    title:'Append Document',
     description:'Append Markdown to an allowed document. expected_etag "*" exclusively creates a missing file.'+rules,
-    inputSchema:append,_meta:meta,annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true},
+    inputSchema:append,_meta:meta,annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false},
   },input=>call('append',input));
   server.registerTool('update_document',{
+    title:'Update Document',
     description:'Replace one uniquely matching partial old_text with new_text, preserving the rest.'+rules,
-    inputSchema:patch,_meta:meta,annotations:{readOnlyHint:false,destructiveHint:true,idempotentHint:true},
+    inputSchema:patch,_meta:meta,annotations:{readOnlyHint:false,destructiveHint:true,idempotentHint:true,openWorldHint:false},
   },input=>call('patch',input));
 }

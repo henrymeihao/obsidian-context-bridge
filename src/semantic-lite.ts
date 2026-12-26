@@ -2,7 +2,7 @@ import {z} from 'zod';
 import type {recallMemory} from './recall.js';
 import type {SearchEnv} from './search.js';
 import {contentGrams,normalizeRecallText,queryTerms} from './recall-query.js';
-import {vectorRecallCandidates} from './semantic-vectors.js';
+import {MAX_EMBED_CHARS,vectorRecallCandidates} from './semantic-vectors.js';
 
 export const reranker = '@cf/baai/bge-reranker-base';
 export type RankInput = {query:string; contexts:{text:string}[]; top_k:number};
@@ -37,9 +37,11 @@ export function automatic(env:Pick<SemanticEnv,'SEMANTIC_LITE'|'SEMANTIC_POLICY'
 // redacted text. These checks supplement, not replace, record classification.
 export function plainText(value:string) {
   const text=value.normalize('NFKC').replace(/\p{Cf}/gu,'').trim();
-  if(!text || /[\p{Cc}@\\/]|\bwww\.|\b[\w.-]+\.(?:com|cn|net|org|io|dev|md|internal)\b/iu.test(text))return false;
+  if(!text || /[\p{Cc}@\\/]|https?:|\bwww\.|\b[\w.-]+\.(?:com|cn|net|org|io|dev|md|internal|ai|app|co|gov|edu|xyz)\b/iu.test(text))return false;
+  if(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i.test(text))return false;
+  if(/\b(?:sk|pk|gh[pousr]|xox[baprs]|akia|cfut|glpat)[_-]/i.test(text))return false;
   if(/(?:家庭|家人|父母|伴侣|爱人|朋友|亲属|孩子|真实姓名|工资单|健康|症状|用药|医院|疾病|财务|借款|收入|存款|薪酬|开户|私钥|令牌|不外传|不上传|不要发送|不要联网|仅本地|\b(?:private|confidential|colleague|coworker|client name|family|spouse|salary|income|bank|health|medical|passport|pin|otp|do not share|local only)\b)/iu.test(text))return false;
-  const packed=text.toLowerCase().replace(/[\s._:：-]/g,'');
+  const packed=text.toLowerCase().replace(/[\s._:：()\[\],/\\-]/g,'');
   return !/(?:\d{7}|[a-f0-9]{16}|[a-z\d]{28}|\d{1,3}(?:\.\d{1,3}){3})/i.test(text) &&
     !/(?:\d{7}|password|passwd|bearer|secret|apikey|privatekey|accesskey|token|cookie|credential|authorization|身份证|护照|住址|地址|银行卡|账户余额|手机号|电话|邮箱|密码|口令|密钥|凭证|验证码|隐私|敏感|病历|确诊|诊断|就医|第三方|他人|同事|客户姓名|联系人|工资|薪资|年薪|salary|patient|medical|ssn|thirdparty|phone|email|address|保密|内部资料|身份证号|微信号)/u.test(packed);
 }
@@ -106,10 +108,15 @@ export async function semanticSupplement({env,baseline,matches,projects,budget,t
   const vectorsEnabled=filtered&&env.SEMANTIC_VECTORS!=='disabled';
   if(!ai||(!matches.length&&!vectorsEnabled)||!baseline.freshness.notes_root_matches||query.length>240||
      (!filtered&&!env.SEMANTIC_APPROVED_PAIRS)||env.SEMANTIC_LITE!=='enabled'||env.ACCESS_MODE!=='vault')return finish('skipped');
-  if(filtered&&(!plainText(query)||query.trim().length<4||/\b[a-z]{2,10}\d{4,10}\b/i.test(query)))return finish('skipped');
+  const trimmedQuery=query.trim();
+  const hanChars=(trimmedQuery.match(/\p{Script=Han}/gu)||[]).length;
+  const tooShortQuery=trimmedQuery.length<4&&hanChars<3;
+  if(filtered&&(!plainText(query)||tooShortQuery||/\b[a-z]{2,10}\d{4,10}\b/i.test(query)))return finish('skipped');
   const controller=new AbortController();
   let timer:ReturnType<typeof setTimeout>|undefined;
   const work=async()=>{
+    const maxSummaryChars=filtered?MAX_EMBED_CHARS:180;
+    const clipText=(text:string)=>text.length<=maxSummaryChars?text:Array.from(text).slice(0,maxSummaryChars).join('').trim();
     const approved=new Set(env.SEMANTIC_APPROVED_PAIRS?.split(',').map(s=>s.trim()));
     const seen=new Set(matches.map(h=>h.source.path));
     const terms=queryTerms(query);
@@ -122,13 +129,18 @@ export async function semanticSupplement({env,baseline,matches,projects,budget,t
     const pool=matches.length?baseline.matches.filter(h=>(h.kind==='memory'||h.kind==='activity')&&
       (!projects.length||projects.includes(h.topic))&&!seen.has(h.source.path)&&h.vault_synced&&!h.conflict&&
       (!filtered||(plainText(h.summary)&&related(h)&&(h.kind==='memory'||(projects.length>0&&h.evidence==='observed_action'))))&&
-      (h.evidence==='user_statement'||h.evidence==='observed_action')&&h.summary.length<=180&&
+      (h.evidence==='user_statement'||h.evidence==='observed_action')&&h.summary.length<=maxSummaryChars&&
       bytes(JSON.stringify(compact(h)))<=budget):[];
     const reviewed=filtered?pool:(await Promise.all(pool.map(async h=>approved.has(await pairDigest(query,h.summary))?h:null)))
       .filter(h=>h!==null);
     const allowed=reviewed.length?await eligible(env,reviewed,baseline.as_of,filtered):new Set<string>();
-    const lexicalEntries=reviewed.filter(h=>allowed.has(h.kind+':'+h.id)).slice(0,maxCandidates);
-    let vectorEntries:Hit[]=[];
+    type CandidateEntry={hit:Hit;text:string};
+    const lexicalEntries:CandidateEntry[]=reviewed
+      .filter(h=>allowed.has(h.kind+':'+h.id))
+      .slice(0,maxCandidates)
+      .map(hit=>({hit,text:filtered?clipText(hit.summary):hit.summary}))
+      .filter(entry=>!filtered||plainText(entry.text));
+    let vectorEntries:CandidateEntry[]=[];
     let vectorStatus:'daily_limit'|'quota_unavailable'|'unavailable'|undefined;
     if(vectorsEnabled&&!controller.signal.aborted){
       try {
@@ -147,16 +159,24 @@ export async function semanticSupplement({env,baseline,matches,projects,budget,t
         });
         calls+=recalled.calls;
         vectorStatus=recalled.status;
-        const lexicalPaths=new Set(lexicalEntries.map(h=>h.source.path));
+        const lexicalPaths=new Set(lexicalEntries.map(e=>e.hit.source.path));
         vectorEntries=recalled.hits
-          .map(item=>item.hit)
-          .filter(h=>!seen.has(h.source.path)&&!lexicalPaths.has(h.source.path)&&plainText(h.summary)&&h.summary.length<=180&&bytes(JSON.stringify(compact(h)))<=budget);
+          .flatMap(item=>{
+            const h=item.hit;
+            if(seen.has(h.source.path)||lexicalPaths.has(h.source.path))return [];
+            if(!plainText(h.summary)||bytes(JSON.stringify(compact(h)))>budget)return [];
+            const rawText=item.rerankText||h.summary;
+            if(!plainText(rawText))return [];
+            const text=clipText(rawText);
+            if(!text||!plainText(text))return [];
+            return [{hit:h,text}];
+          });
       } catch {
         if(controller.signal.aborted)return finish('timeout');
         vectorStatus='unavailable';
       }
     }
-    const entries=vectorEntries.length
+    let entries:CandidateEntry[]=vectorEntries.length
       ?[...lexicalEntries.slice(0,Math.max(0,maxCandidates-vectorEntries.length)),...vectorEntries].slice(0,maxCandidates)
       :lexicalEntries;
     if(!entries.length||controller.signal.aborted){
@@ -164,10 +184,37 @@ export async function semanticSupplement({env,baseline,matches,projects,budget,t
       if(vectorStatus)return finish(vectorStatus);
       return finish('skipped');
     }
-    const input={query,contexts:entries.map(h=>({text:h.summary})),top_k:1};
-    const size=bytes(JSON.stringify(input));
-    // Pairwise ranking can repeat the question for every candidate.
-    if(size+(entries.length-1)*bytes(query)>maxInputBytes)return finish('input_limit');
+    const queryBytes=bytes(query);
+    const buildInput=(list:CandidateEntry[])=>{
+      const payload={query,contexts:list.map(e=>({text:e.text})),top_k:1};
+      const size=bytes(JSON.stringify(payload));
+      // Pairwise ranking can repeat the question for every candidate.
+      const pairwise=size+(list.length-1)*queryBytes;
+      return {payload,size,pairwise};
+    };
+    let built=buildInput(entries);
+    if(built.pairwise>maxInputBytes){
+      if(!filtered)return finish('input_limit');
+      // In automatic filtered-v1 mode, trim cleanly to the largest subset that fits maxInputBytes
+      // (prioritizing top vector matches alongside top lexical matches) instead of aborting all reranking.
+      const prioritized:CandidateEntry[]=[];
+      const maxLen=Math.max(vectorEntries.length,lexicalEntries.length);
+      for(let i=0;i<maxLen;i++){
+        if(i<vectorEntries.length)prioritized.push(vectorEntries[i]);
+        if(i<lexicalEntries.length)prioritized.push(lexicalEntries[i]);
+      }
+      const trimmed:CandidateEntry[]=[];
+      for(const entry of prioritized){
+        if(trimmed.length>=maxCandidates)break;
+        const next=[...trimmed,entry];
+        if(buildInput(next).pairwise<=maxInputBytes)trimmed.push(entry);
+      }
+      if(!trimmed.length)return finish('input_limit');
+      entries=trimmed;
+      built=buildInput(entries);
+    }
+    const input=built.payload;
+    const size=built.size;
     if(!env.SEARCH_DB)return finish('quota_unavailable');
     try {
       const slot=await reserveCall(env.SEARCH_DB);
@@ -177,10 +224,10 @@ export async function semanticSupplement({env,baseline,matches,projects,budget,t
     candidates=entries.length;inputBytes=size;calls+=1;
     const result=decision.safeParse(await ai.run(reranker,input,{signal:controller.signal}));
     if(!result.success)return finish('invalid_response');
-    const {id,score}=result.data.response[0], hit=entries[id];
-    if(!hit||score<0||score>1)return finish('invalid_response');
+    const {id,score}=result.data.response[0], entry=entries[id];
+    if(!entry||score<0||score>1)return finish('invalid_response');
     if(score<0.5)return finish('low_score');
-    return finish('added',hit);
+    return finish('added',entry.hit);
   };
   try {
     const timeout=new Promise<ReturnType<typeof finish>>(resolve=>{

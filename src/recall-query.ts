@@ -160,7 +160,7 @@ export function compileRelevance(terms:ReturnType<typeof queryTerms>) {
   if(!specificExact&&!specificGroup&&matchedGroups<2&&!enoughGrams&&
     !genericWords.has(terms.exact[0]||''))return 0;
   // A short titled note should not lose to a diary containing more incidental query grams.
-  const headGrams=terms.grams.filter(w=>head.includes(w)).length;
+  const headGrams=meaningfulGrams.filter(w=>head.includes(w)).length;
   return score+(grams>=Math.min(2,terms.grams.length)?grams:0)+headGrams*12;
   };
   return Object.assign((text:string,title:string)=>normalized(normalizeRecallText(text),normalizeRecallText(title)),{normalized});

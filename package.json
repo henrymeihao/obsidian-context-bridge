@@ -1,11 +1,30 @@
 {
   "name": "obsidian-context-bridge",
+  "version": "1.1.1",
+  "description": "Remote MCP server on Cloudflare Workers for reading, searching, and structured personal memory/activity/episode sync with an Obsidian vault over WebDAV.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/henrymeihao/obsidian-context-bridge.git"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "obsidian",
+    "cloudflare-workers",
+    "oauth2",
+    "webdav",
+    "personal-memory",
+    "rag"
+  ],
   "private": true,
   "type": "module",
   "scripts": {
     "check": "tsc --noEmit",
     "check:eval": "tsc --noEmit -p tsconfig.eval.json",
     "eval:recall": "tsx scripts/evaluate-consumption.ts",
+    "eval:v1.1": "tsx scripts/evaluate-v1-1-recall.ts",
+    "eval:regression": "tsx scripts/evaluate-v1-1-recall.ts --check",
     "test:recall-index": "tsx --test scripts/recall-index/*.test.mjs",
     "test": "tsx --test test/*.test.ts test/*.integration.mjs",
     "dev": "wrangler dev",
@@ -13,14 +32,14 @@
     "owner-key": "node scripts/create-owner-key.mjs"
   },
   "dependencies": {
-    "@cloudflare/workers-oauth-provider": "1.2.4",
-    "@modelcontextprotocol/sdk": "1.32.2",
+    "@cloudflare/workers-oauth-provider": "1.5.0",
+    "@modelcontextprotocol/sdk": "1.32.3",
     "fast-xml-parser": "^5.12.1",
     "re2js": "^2.10.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "latest",
+    "@cloudflare/workers-types": "5.20261110.1",
     "@types/node": "^24.0.0",
     "tsx": "^4.20.0",
     "typescript": "^5.9.0",

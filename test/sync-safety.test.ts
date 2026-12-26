@@ -42,12 +42,13 @@ test('truncated directory listing is not proof of deletion',async()=>{
   assert.equal(f.state().complete,true);assert.ok(f.state().skipped.includes('[directory listing may be truncated]'));assert.equal(f.sql.prepare('SELECT COUNT(*) AS n FROM notes').get()!.n,2);assert.equal(f.sql.prepare("SELECT value FROM index_meta WHERE key='last_full_scan_at'").get(),undefined);f.sql.close();
 });
 
-test('file changing between pages retains old content and blocks sweep even after retry resolves',async()=>{
-  const f=syncFixture();f.seed('changing.md','old evidence');f.seed('unseen.md');let reads=0;
-  await syncIndex(f.env,async(_url,init)=>{if(init?.method==='PROPFIND')return new Response('<multistatus xmlns="DAV:"><response><href>/dav/fixture/changing.md</href><propstat><status>HTTP/1.1 200 OK</status><prop><resourcetype/><getetag>new</getetag></prop></propstat></response></multistatus>',{status:207});return new Response('x'.repeat(30001),{headers:{etag:String(++reads)}});});
-  assert.equal(f.state().lastError,'source_changed');assert.equal(f.sql.prepare("SELECT content FROM notes WHERE path='changing.md'").get()!.content,'old evidence');
-  f.retryNow();await syncIndex(f.env,async()=>new Response('x'.repeat(30001),{headers:{etag:'stable'}}));
-  assert.equal(f.state().complete,true);assert.equal(f.sql.prepare("SELECT content FROM notes WHERE path='changing.md'").get()!.content,'x'.repeat(30001));assert.ok(f.sql.prepare("SELECT path FROM notes WHERE path='unseen.md'").get());f.sql.close();
+test('large >30k note is fetched atomically in a single GET; transient GET error retains old content and blocks sweep until next clean scan',async()=>{
+  const f=syncFixture();f.seed('changing.md','old evidence');f.seed('unseen.md');let gets=0;
+  await syncIndex(f.env,async(_url,init)=>{if(init?.method==='PROPFIND')return new Response('<multistatus xmlns="DAV:"><response><href>/dav/fixture/changing.md</href><propstat><status>HTTP/1.1 200 OK</status><prop><resourcetype/><getetag>new</getetag></prop></propstat></response></multistatus>',{status:207});gets++;return new Response(null,{status:503});});
+  assert.equal(f.state().lastError,'webdav_503');assert.equal(f.sql.prepare("SELECT content FROM notes WHERE path='changing.md'").get()!.content,'old evidence');assert.equal(gets,1);
+  gets=0;f.retryNow();await syncIndex(f.env,async()=>{gets++;return new Response('x'.repeat(65000),{headers:{etag:'stable'}});});
+  assert.equal(gets,1,'note >30k chars must be fetched in exactly 1 GET');
+  assert.equal(f.state().complete,true);assert.equal(f.sql.prepare("SELECT content FROM notes WHERE path='changing.md'").get()!.content,'x'.repeat(65000));assert.ok(f.sql.prepare("SELECT path FROM notes WHERE path='unseen.md'").get());f.sql.close();
 });
 
 test('unseen but existing notes and failed verification remain indexed; only precise 404 is cleaned once',async()=>{

@@ -347,10 +347,15 @@ test('syncMemories skips redundant memory_views and empty cursor writes while pr
     'unchanged topic must not write memory_views',
   );
 
-  // Second syncMemories with same 1 topic skips BOTH memory_views and memory_view_cursor writes
+  // Second syncMemories with same unchanged revision skips BOTH WebDAV polling AND all D1 writes
   const log2 = wrapDbWithLog(f.sql);
-  await syncMemories({ ...f.env, SEARCH_DB: log2.db }, f.fetcher);
-  assert.equal(log2.queries.filter(q => q.kind === 'run').length, 0, 'steady-state single-topic syncMemories must perform zero D1 writes');
+  let idleFetches = 0;
+  await syncMemories({ ...f.env, SEARCH_DB: log2.db }, (async (...args: Parameters<typeof fetch>) => {
+    idleFetches++;
+    return f.fetcher(...args);
+  }) as typeof fetch);
+  assert.equal(log2.queries.filter(q => q.kind === 'run').length, 0, 'steady-state idle syncMemories must perform zero D1 writes');
+  assert.equal(idleFetches, 0, 'steady-state idle syncMemories must perform zero WebDAV fetches');
 
   // If sync_error was previously set (e.g. transient webdav_retry), refreshMemoryTopic MUST still write to clear it to NULL
   f.sql.prepare("UPDATE memory_views SET sync_error='webdav_retry' WHERE vault='fixture' AND topic='topic-alpha'").run();
@@ -358,10 +363,12 @@ test('syncMemories skips redundant memory_views and empty cursor writes while pr
   assert.deepEqual(cleared, { updated: true, conflict: false });
   assert.equal(f.sql.prepare("SELECT sync_error FROM memory_views WHERE topic='topic-alpha'").get()!.sync_error, null);
 
-  // Manual WebDAV edit is still detected and preserved without overwriting
+  // Manual WebDAV edit is detected on refresh / new memory capture and kept visible by syncMemories without overwriting
   const topicPath = 'Agent共享/个人记忆/主题/topic-alpha.md';
   f.files.set(topicPath, { text: 'Owner manual edit', version: 99 });
   const putsBefore = f.puts;
+  const conflictResult = await refreshMemoryTopic(f.env, 'topic-alpha', f.fetcher);
+  assert.deepEqual(conflictResult, { updated: false, conflict: true });
   await assert.rejects(syncMemories(f.env, f.fetcher), /retry or conflict/);
   assert.equal(f.puts, putsBefore, 'manual edit must not be overwritten');
   assert.equal(f.files.get(topicPath)!.text, 'Owner manual edit');

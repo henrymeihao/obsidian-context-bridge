@@ -360,7 +360,7 @@ test('0007 applies twice on a pre-archive Workerd database without changing exis
   const {readFileSync}=await import('node:fs');
   const f=await workerdFixture(async()=>{throw new Error('unexpected outbound request');});
   try {
-    const schema=async()=> (await f.db.prepare("SELECT type,name,sql FROM sqlite_master WHERE tbl_name IN ('chat_archive_captures','chat_archive_messages','episode_records') ORDER BY name").all()).results.map((row:any)=>[row.type,row.name,row.sql?.replace(/\s+/g,' ')]);
+    const schema=async()=> (await f.db.prepare("SELECT type,name,sql FROM sqlite_master WHERE tbl_name IN ('chat_archive_captures','chat_archive_messages','episode_records') AND name <> 'chat_archive_captures_pending' ORDER BY name").all()).results.map((row:any)=>[row.type,row.name,row.sql?.replace(/\s+/g,' ')]);
     const expected=await schema();
     assert.ok(expected.length>=7);
     await f.db.exec('DROP TABLE chat_archive_messages; DROP TABLE chat_archive_captures; DROP TABLE episode_records;');

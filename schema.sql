@@ -3,6 +3,7 @@ CREATE TABLE IF NOT EXISTS notes (
  bytes INTEGER NOT NULL, modified TEXT, etag TEXT, indexed_at TEXT NOT NULL,
  seen_generation TEXT NOT NULL DEFAULT ''
 );
+CREATE INDEX IF NOT EXISTS notes_path_indexed_at ON notes(path, indexed_at);
 CREATE TABLE IF NOT EXISTS index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
 -- Additive migration: existing notes, index and OAuth grants are unchanged.
@@ -40,6 +41,7 @@ CREATE TABLE IF NOT EXISTS memory_views (
  vault TEXT NOT NULL, topic TEXT NOT NULL, content TEXT NOT NULL, sync_error TEXT,
  PRIMARY KEY(vault,topic)
 );
+CREATE INDEX IF NOT EXISTS memory_views_errors ON memory_views(vault) WHERE sync_error IS NOT NULL;
 
 -- Additive only; no changes to notes, Activity, Memory or existing OAuth grants.
 -- Reports of questions whose record exists but was not returned. Never read by recall or indexing.
@@ -71,6 +73,7 @@ CREATE TABLE IF NOT EXISTS document_operations (
  verified INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT (unixepoch()),
  PRIMARY KEY(vault,op)
 );
+CREATE INDEX IF NOT EXISTS document_ops_stale_backup ON document_operations(vault, created_at) WHERE verified = 1 AND backup IS NOT NULL;
 
 -- Additive only; raw Chat Archive and derived Episode records have independent queues.
 CREATE TABLE IF NOT EXISTS chat_archive_captures (
@@ -80,6 +83,7 @@ CREATE TABLE IF NOT EXISTS chat_archive_captures (
  retry_after INTEGER NOT NULL DEFAULT 0, sync_error TEXT,
  PRIMARY KEY(vault,capture_id)
 );
+CREATE INDEX IF NOT EXISTS chat_archive_captures_pending ON chat_archive_captures(vault) WHERE vault_synced = 0;
 CREATE TABLE IF NOT EXISTS chat_archive_messages (
  vault TEXT NOT NULL, conversation_id TEXT NOT NULL, message_id TEXT NOT NULL,
  capture_id TEXT NOT NULL, payload TEXT NOT NULL, fingerprint TEXT NOT NULL,
@@ -105,7 +109,8 @@ CREATE INDEX IF NOT EXISTS episode_queue ON episode_records(vault,vault_synced,r
 CREATE TABLE IF NOT EXISTS notes_fts_meta (
  path TEXT PRIMARY KEY,
  indexed_at TEXT NOT NULL,
- normalizer TEXT NOT NULL
+ normalizer TEXT NOT NULL,
+ fts_rowid INTEGER
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
  path UNINDEXED,
@@ -126,3 +131,4 @@ CREATE TABLE IF NOT EXISTS semantic_vectors (
  PRIMARY KEY(vault, kind, record_id)
 );
 CREATE INDEX IF NOT EXISTS semantic_vectors_vault_kind ON semantic_vectors(vault, kind, topic);
+CREATE INDEX IF NOT EXISTS semantic_vectors_vault_model ON semantic_vectors(vault, model, kind, topic, updated_at DESC);

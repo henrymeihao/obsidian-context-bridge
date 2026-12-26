@@ -3,7 +3,7 @@ import {allocate,dimensions,representative} from './compound.js';
 import {recallMemory,recallSchema,recallLimits,type RecallOptions,type RecallExecution} from './recall.js';
 import {getActivityContext,activityPath} from './activity.js';
 import {readNote,safeParts} from './read.js';
-import {indexStatus,type SearchEnv} from './search.js';
+import {type SearchEnv} from './search.js';
 import {queryTerms,candidateTerms,normalizeRecallText,compileRelevance,contentGrams} from './recall-query.js';
 import {readStage} from './read-diagnostics.js';
 import {automatic,semanticSupplement,type SemanticEnv} from './semantic-lite.js';
@@ -19,7 +19,7 @@ type Step={route:string;query?:string;project?:string;path?:string;matches?:numb
 const aliases=[
  {when:/简历|履历|\bresume\b|\bcv\b/i,words:['简历','resume','cv']},
  {when:/投资|\binvest(?:ment)?\b/i,words:['投资','invest','investment']},
- {when:/(?:量化|性能|项目).*(?:成果|结果|指标)|(?:成果|结果|指标).*(?:量化|性能|项目)|kooko/i,words:['简历','履历','月度回顾','resume']},
+ {when:/(?:量化|性能|项目).*(?:成果|结果|指标)|(?:成果|结果|指标).*(?:量化|性能|项目)/i,words:['简历','履历','月度回顾','resume']},
 ];
 const backup=/(?:^|\/)(?:work|backups?|[^/]*备份[^/]*)(?:\/|$)/i;
 const historical=/历史|归档|迁移|旧版|草案|draft/i;
@@ -71,7 +71,7 @@ export async function retrieveContext(env:SearchEnv & SemanticEnv,raw:RetrievalO
  const output=/素材|原话|写过|写(?:一篇|文章)|source material|quotes|writing/i.test(q);
  const status=/下一步|进展|做到哪|还(?:缺|没)|继续|接着|目前|现在|next step|status|resume work/i.test(q);
  const preference=/偏好|喜欢|以后.*(?:规划|安排)|优先.*而不是|旅行.*(?:优先|规划)|what should you prioritize.*travel/i.test(q);
- const source=/简历|履历|手册|宪法|投资.*(?:规则|纪律|原则)|量化.*(?:成果|结果|指标)|(?:成果|结果|指标).*量化|性能.*(?:成果|结果|指标)|(?:成果|结果|指标).*性能|kooko|\.md\b|\bresume\b|\bhandbook\b/i.test(q);
+ const source=/简历|履历|手册|宪法|投资.*(?:规则|纪律|原则)|量化.*(?:成果|结果|指标)|(?:成果|结果|指标).*量化|性能.*(?:成果|结果|指标)|(?:成果|结果|指标).*性能|\.md\b|\bresume\b|\bhandbook\b/i.test(q);
  const intent=retrospective?'retrospective':explicitHistory?'decision-history':ownerChoice?'decision-recall':output?'output-material':source?'current-source':preference?'preference-recall':status?'project-continuation':'discovery';
  const effective:RecallOptions={...options,...(explicitHistory&&raw.mode===undefined&&!o.as_of?{mode:'timeline' as const}:{}),...((explicitHistory||retrospective)&&raw.detail===undefined?{detail:'context' as const}:{})};
  // Select evidence lanes from a bounded pool, then apply the caller's final limit.
@@ -167,14 +167,15 @@ export async function retrieveContext(env:SearchEnv & SemanticEnv,raw:RetrievalO
  const historicalBoundary=!!o.as_of||!!o.to&&Date.parse(o.to)<Date.now();
  if(historicalBoundary)gaps.push('Current live source reads were skipped for a historical time boundary; historical source versions are not reconstructed.');
  if(!o.types?.length&&!retrospective&&!historicalBoundary){
-  const freshness=await readStage('freshness_sql',()=>indexStatus(env),[]);
+  const freshness=baseline.freshness.notes;
   if(freshness.root===env.WEBDAV_ROOT){
    const titleQuery=q.replace(/我以前|我过去|我们|我的|为什么|是什么|什么|怎么|哪些|下一步|当初|当时|找一下|帮我|请|关于|这个项目|这篇文章|目前|现在|以前|记录|做到哪里|做到哪|还缺|还没|出发前|要做/g,' ').replace(/\b(?:status|next steps?|current|why)\b/gi,' ').trim()||q;
    // File names are matched on the question's own phrasing; dictionary words would match folder names.
    const terms=queryTerms(titleQuery,{words:false}),extra=aliases.filter(a=>a.when.test(q)).flatMap(a=>a.words);
    const tokens=candidateTerms({...terms,exact:[...terms.exact,...extra]}).sort((a,b)=>b.weight-a.weight).slice(0,80);
    const focus=candidateTerms({exact:(o.focus||[]).map(s=>s.normalize('NFKC').toLowerCase()),expanded:[],groups:[],grams:[]});
-   const focusMatch=(column:string)=>`(CASE WHEN json_extract(value,'$.boundary') THEN (' '||lower(${column})||' ') GLOB ('*[^a-z0-9]'||json_extract(value,'$.term')||'[^a-z0-9]*') ELSE instr(lower(${column}),json_extract(value,'$.term'))>0 END)`;
+   const noteLowerExpr="CASE WHEN notes.lower_content='' THEN lower(notes.content) ELSE notes.lower_content END";
+   const focusMatch=(column:string,lowered=false)=>{const text=lowered?column:`lower(${column})`;return `(CASE WHEN json_extract(value,'$.boundary') THEN (' '||${text}||' ') GLOB ('*[^a-z0-9]'||json_extract(value,'$.term')||'[^a-z0-9]*') ELSE instr(${text},json_extract(value,'$.term'))>0 END)`;};
    const hasFilenameTime=!!o.from||!!o.to;
    const filenameTimeSql=hasFilenameTime?` AND COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',modified),indexed_at)>=? AND COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',modified),indexed_at)<=?`:'';
    const filenameTimeParams=hasFilenameTime?[o.from?new Date(o.from).toISOString():'',o.to?new Date(o.to).toISOString():'9999']:[];
@@ -184,8 +185,8 @@ export async function retrieveContext(env:SearchEnv & SemanticEnv,raw:RetrievalO
      SELECT COALESCE(SUM(json_extract(value,'$.weight')),0) FROM folded_path CROSS JOIN json_each(?) WHERE instr(folded_path.head,json_extract(value,'$.term'))>0) AS lexical
     FROM notes
     WHERE NOT ${generatedMirrorSql('notes.path')}
-    AND (?='[]' OR EXISTS(SELECT 1 FROM json_each(?) WHERE ${focusMatch('notes.path')} OR ${focusMatch('notes.content')}))
-    AND (?='[]' OR EXISTS(SELECT 1 FROM json_each(?) WHERE instr(lower(notes.path),value)>0 OR instr(lower(notes.content),value)>0))${filenameTimeSql}
+    AND (?='[]' OR EXISTS(SELECT 1 FROM json_each(?) WHERE ${focusMatch('notes.path')} OR ${focusMatch(noteLowerExpr,true)}))
+    AND (?='[]' OR EXISTS(SELECT 1 FROM json_each(?) WHERE instr(lower(notes.path),value)>0 OR instr(${noteLowerExpr},value)>0))${filenameTimeSql}
     ) SELECT path,modified,indexed_at,bytes,lexical FROM filename_candidates WHERE lexical>0 ORDER BY lexical DESC,path LIMIT 33`).bind(JSON.stringify(tokens),JSON.stringify(focus),JSON.stringify(focus),JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),...filenameTimeParams).all<{path:string;modified:string|null;indexed_at:string;lexical:number;bytes:number}>());
    if(rows.results.length>32)anyTruncated=true;
    const score=compileRelevance(terms);
@@ -271,11 +272,13 @@ export async function retrieveContext(env:SearchEnv & SemanticEnv,raw:RetrievalO
   coverage:activity.coverage}:undefined;
  if(compactActivity?.truncated)gaps.push('Project context was compacted; read Activity sources or paginate for full task coverage.');
  if(anyTruncated)gaps.push('At least one discovery/candidate set was capped; missing evidence is not proof of absence.');
- if(!matches.length)gaps.push('No attributable evidence found on the attempted routes.');
  if(!eligible.length&&intent==='project-continuation')gaps.push('No unambiguous project ID matched the question; no project state was inferred.');
  const scopedProjects=subject.length?subject.map(p=>p.project):o.topics??[];
  const semantic:Partial<Awaited<ReturnType<typeof semanticSupplement>>> = budget&&!o.as_of&&env.SEMANTIC_LITE==='enabled'&&(!resolvedNamed.length||subject.length)
   ?await semanticSupplement({env,baseline,matches,projects:scopedProjects,budget,types:o.types,from:o.from,to:o.to}):{};
- return {...baseline,...semantic,corrections:corrections.slice(0,50).map(c=>({...c,path:activityPath(c.event_id)})),query:q,matches,insufficient_evidence:matches.length===0,candidate_truncated:anyTruncated,conflicts:baseline.conflicts||matches.some(h=>h.conflict),
+ const hasSupplement=Boolean('supplement' in semantic&&semantic.supplement);
+ if(!matches.length&&!hasSupplement)gaps.push('No attributable evidence found on the attempted routes.');
+ else if(!matches.length&&hasSupplement)gaps.push('Lexical routes found no direct match; one attributed semantic supplement was returned.');
+ return {...baseline,...semantic,corrections:corrections.slice(0,50).map(c=>({...c,path:activityPath(c.event_id)})),query:q,matches,insufficient_evidence:matches.length===0&&!hasSupplement,candidate_truncated:anyTruncated,conflicts:baseline.conflicts||matches.some(h=>h.conflict),
   ...(compactActivity?{project_context:compactActivity}:{}),source_verifications:verifications,routing:{strategy:'auto',intent,projects:eligible.map(p=>p.project),steps,gaps:[...new Set(gaps)],limits:{recall_passes:3,live_reads:2,activity_lookups:1},planner:'Bounded rule-based routing over the question and source catalog; round-robin fusion across evidence routes, not a semantic model. Explicit filters remain in force.'}};
 }

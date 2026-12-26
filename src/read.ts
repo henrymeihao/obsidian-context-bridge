@@ -1,11 +1,37 @@
+import { sanitizeUntrustedText } from './sanitize.js';
+
 export interface ReadEnv {
   XHS_DOCUMENT_DIR?: string;
   INSPIRATION_DIR?: string;
+  PUBLIC_ORIGIN?: string;
   WEBDAV_ROOT: string;
   ALLOWED_NOTES: string;
   ACCESS_MODE?: string;
   WEBDAV_USERNAME: string;
   WEBDAV_PASSWORD: string;
+}
+
+export function wwwAuthenticateScope(env: { PUBLIC_ORIGIN?: string }, scopes: string[]): string {
+  const scopeValue = scopes.join(' ');
+  const origin = env.PUBLIC_ORIGIN && !env.PUBLIC_ORIGIN.includes('REPLACE')
+    ? (() => { try { return new URL(env.PUBLIC_ORIGIN).origin; } catch { return ''; } })()
+    : '';
+  return origin
+    ? `Bearer error="insufficient_scope", scope="${scopeValue}", resource_metadata="${origin}/.well-known/oauth-protected-resource"`
+    : `Bearer error="insufficient_scope", scope="${scopeValue}"`;
+}
+
+export function assertStrongEtag(etag: string | null | undefined, message = 'Strong ETag required.'): string {
+  if (
+    !etag
+    || etag.length > 256
+    || etag === '*'
+    || /^[Ww]\//.test(etag)
+    || !/^(?:"[^"\x00-\x20\x7f]+"|[A-Za-z0-9_+/=.:-]+)$/.test(etag)
+  ) {
+    throw new Error(message);
+  }
+  return etag;
 }
 
 export function allowedNotes(env: ReadEnv): string[] {
@@ -23,7 +49,7 @@ export function noteUrl(env: ReadEnv, path: string): string {
 export function safeParts(path: string, allowRoot = false): string[] {
   if (allowRoot && path === '') return [];
   const parts = path.split('/');
-  if (!path || path.length > 2048 || /[\\%\x00-\x1f]/.test(path) || parts.some(s => !s || s === '.' || s === '..' || s.startsWith('.'))) {
+  if (!path || path.length > 2048 || /[\\%\x00-\x1f\x7f-\x9f]/.test(path) || parts.some(s => !s || s === '.' || s === '..' || s.startsWith('.'))) {
     throw new Error('Note path is outside the permitted vault.');
   }
   return parts;
@@ -79,6 +105,20 @@ async function boundedText(response: Response, maxBytes: number): Promise<string
   return new TextDecoder().decode(content);
 }
 
+export async function readNoteRaw(env: ReadEnv, path: string, fetcher: typeof fetch = fetch, maxBytes = 500 * 1024) {
+  const url = noteUrl(env, path);
+  const permittedBytes = env.ACCESS_MODE === 'vault' ? 16 * 1024 * 1024 : 128 * 1024;
+  if (!Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > permittedBytes) throw new Error('Note byte budget is invalid.');
+  const response = await request(env, url, { method: 'GET' }, fetcher);
+  const text = (await boundedText(response, maxBytes)).replace(/\r\n?/g, '\n');
+  return {
+    path,
+    text,
+    etag: response.headers.get('etag'),
+    lastModified: response.headers.get('last-modified'),
+  };
+}
+
 export async function readNote(env: ReadEnv, path: string, fetcher: typeof fetch = fetch, options: { offset?: number; length?: number; startLine?: number; endLine?: number; maxBytes?:number } = {}) {
   const url = noteUrl(env, path);
   const permittedBytes=env.ACCESS_MODE==='vault'?16*1024*1024:128*1024;
@@ -97,10 +137,11 @@ export async function readNote(env: ReadEnv, path: string, fetcher: typeof fetch
     offset = start > lines.length ? fullText.length : lines.slice(0, start - 1).reduce((sum, line) => sum + line.length + 1, 0);
     if (end != null) stop = lines.slice(0, end).join('\n').length;
   }
-  const text = fullText.slice(offset, Math.min(stop, offset + length));
+  const rawSlice = fullText.slice(offset, Math.min(stop, offset + length));
+  const text = sanitizeUntrustedText(rawSlice);
   const startLine = fullText.slice(0, offset).split('\n').length;
-  const endLine = fullText.slice(0, offset + Math.max(0, text.length - 1)).split('\n').length;
-  return { path, text, offset, startLine, endLine, totalCharacters: fullText.length, nextOffset: offset + text.length < stop ? offset + text.length : null,
+  const endLine = fullText.slice(0, offset + Math.max(0, rawSlice.length - 1)).split('\n').length;
+  return { path, text, offset, startLine, endLine, totalCharacters: fullText.length, nextOffset: offset + rawSlice.length < stop ? offset + rawSlice.length : null,
     source: { path, startLine, endLine, citation: `【${path}:L${startLine}${endLine === startLine ? '' : '-L' + endLine}】` },
     citationInstruction: 'Cite the source range when using this note; distinguish the author’s statements from your own inference.', etag: response.headers.get('etag'),
     lastModified: response.headers.get('last-modified'), fetchedAt: new Date().toISOString() };
@@ -110,7 +151,7 @@ import { XMLParser, XMLValidator } from 'fast-xml-parser';
 export interface Entry { path: string; type: 'directory' | 'note'; bytes: number | null; lastModified: string | null; etag?: string | null }
 export function parseDirectory(env: ReadEnv, path: string, xml: string) {
   if (/<!DOCTYPE|<!ENTITY/i.test(xml) || XMLValidator.validate(xml) !== true) throw new Error('WebDAV returned invalid directory XML.');
-  const data = new XMLParser({ removeNSPrefix: true, parseTagValue: false, ignoreAttributes: false }).parse(xml);
+  const data = new XMLParser({ removeNSPrefix: true, parseTagValue: false, ignoreAttributes: false, processEntities: false }).parse(xml);
   if (!data.multistatus) throw new Error('WebDAV returned an unexpected directory response.');
   const array = (v: any): any[] => v == null ? [] : Array.isArray(v) ? v : [v];
   const root = decodeURIComponent(new URL(rootUrl(env)).pathname);

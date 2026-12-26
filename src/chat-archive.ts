@@ -1,8 +1,9 @@
 import { z } from 'zod';
 import { immutableFile, request, textBody } from './activity.js';
-import { safeParts, noteUrl } from './read.js';
+import { authorization, safeParts, noteUrl } from './read.js';
 import type { SearchEnv } from './search.js';
 import { retryOnBusy } from './read-diagnostics.js';
+import { hasDisallowedMultilineControl, isSafeHttpUrl, sanitizeUntrustedText } from './sanitize.js';
 import {
   captureExperienceSchema as episodeCaptureSchema,
   evidenceSchema,
@@ -20,13 +21,13 @@ export const EPISODE_SCOPE = 'context:write:episodes';
 const ARCHIVE_ROOT = 'Agent共享/Chat Archive';
 const id = z.string().regex(/^[A-Za-z0-9_-]{8,120}$/);
 const captureId = z.string().regex(/^[A-Za-z0-9_-]{8,100}$/);
-const line = (max: number) => z.string().trim().min(1).max(max).refine(value => !/[\r\n\x00-\x1f]/.test(value), 'Use one line.');
+const line = (max: number) => z.string().trim().min(1).max(max).refine(value => !/[\r\n\x00-\x1f\x7f]/.test(value), 'Use one line.');
 const sourceSchema = z.object({
   platform: z.string().regex(/^[a-z0-9][a-z0-9_-]{1,79}$/),
   client: line(80),
   agent: line(80),
   conversation_id: line(240),
-  source_uri: z.string().url().max(2000).optional(),
+  source_uri: z.string().url().max(2000).refine(isSafeHttpUrl, 'source_uri must use http:// or https://.').optional(),
   source_window: line(400),
   capture_boundary: z.enum(['selected_messages', 'visible_window', 'conversation_export']),
 }).strict();
@@ -34,7 +35,7 @@ const messageSchema = z.object({
   message_id: id,
   role: z.enum(['user', 'assistant', 'system', 'tool']),
   occurred_at: z.string().datetime({ offset: true }),
-  content: z.string().min(1).max(20000),
+  content: z.string().min(1).max(20000).refine(value => !hasDisallowedMultilineControl(value), 'Disallowed control character.'),
   source_locator: line(400).optional(),
 }).strict();
 export const chatArchiveSchema = z.object({
@@ -117,8 +118,7 @@ function renderMessage(message: ChatMessage, recordedAt: string) {
 }
 async function ensureDirectory(env: SearchEnv, path: string, fetcher: typeof fetch) {
   const safe = safeParts(path);
-  const auth = btoa(String.fromCharCode(...new TextEncoder().encode(`${env.WEBDAV_USERNAME}:${env.WEBDAV_PASSWORD}`)));
-  const response = await fetcher(noteUrl(env, `${safe.join('/')}/sentinel.md`).replace(/sentinel\.md$/, ''), { method: 'MKCOL', redirect: 'manual', signal: AbortSignal.timeout(15000), headers: { Authorization: `Basic ${auth}` } });
+  const response = await fetcher(noteUrl(env, `${safe.join('/')}/sentinel.md`).replace(/sentinel\.md$/, ''), { method: 'MKCOL', redirect: 'manual', signal: AbortSignal.timeout(15000), headers: { Authorization: authorization(env) } });
   await response.body?.cancel();
   if (![201, 204, 405].includes(response.status)) throw new Error(`Chat Archive directory creation failed (${response.status}).`);
 }
@@ -243,6 +243,20 @@ export function episodeRecordPath(episode: Episode, revision: number) {
 // Preserve the original Evidence locator when a later snapshot merely
 // paraphrases source_window. Keep the submitted snapshot/fingerprint intact;
 // only the effective Evidence used for Vault sync and recall is canonicalized.
+function canonicalizeEpisodeEvidence(items: Evidence[], originals: Map<string, Evidence>, strict: boolean): Evidence[] {
+  const withoutWindow = (item: Evidence) => JSON.stringify({
+    ...item, source: { ...item.source, source_window: undefined },
+  });
+  return items.map(raw => {
+    const item = evidenceSchema.parse(raw), original = originals.get(item.evidence_id);
+    if (!original) return item;
+    if (withoutWindow(original) !== withoutWindow(item)) {
+      if (strict) throw new Error('Episode Evidence conflict. Use a new Evidence ID for changed facts or source fields.');
+      return item;
+    }
+    return original;
+  });
+}
 async function effectiveEpisodeEvidence(
   env: SearchEnv, episodeId: string, revision: number, items: Evidence[], strict: boolean,
 ): Promise<Evidence[]> {
@@ -258,18 +272,75 @@ async function effectiveEpisodeEvidence(
     const item = evidenceSchema.parse(JSON.parse(row.evidence));
     if (!originals.has(item.evidence_id)) originals.set(item.evidence_id, item);
   }
-  const withoutWindow = (item: Evidence) => JSON.stringify({
-    ...item, source: { ...item.source, source_window: undefined },
-  });
-  return items.map(raw => {
-    const item = evidenceSchema.parse(raw), original = originals.get(item.evidence_id);
-    if (!original) return item;
-    if (withoutWindow(original) !== withoutWindow(item)) {
-      if (strict) throw new Error('Episode Evidence conflict. Use a new Evidence ID for changed facts or source fields.');
-      return item;
+  return canonicalizeEpisodeEvidence(items, originals, strict);
+}
+async function effectiveEpisodeEvidenceBatch(
+  env: SearchEnv,
+  entries: Array<{ episodeId: string; revision: number; items: Evidence[] }>,
+): Promise<Evidence[][]> {
+  const multiRev = entries.filter(entry => entry.revision > 1);
+  if (!multiRev.length) return entries.map(entry => entry.items);
+  const maxRevByEpisode = new Map<string, number>();
+  const wantedEvidenceIds = new Set<string>();
+  for (const entry of multiRev) {
+    const prev = maxRevByEpisode.get(entry.episodeId) ?? 0;
+    if (entry.revision > prev) maxRevByEpisode.set(entry.episodeId, entry.revision);
+    for (const item of entry.items) wantedEvidenceIds.add(item.evidence_id);
+  }
+  const episodeIds = [...maxRevByEpisode.keys()];
+  const priorRows = await retryOnBusy(() =>
+    database(env).prepare(
+      `SELECT e.episode_id, e.revision, ev.value AS evidence
+       FROM episode_records e, json_each(e.evidence_payload) ev
+       WHERE e.vault=? AND e.episode_id IN (SELECT value FROM json_each(?))
+         AND json_extract(ev.value,'$.evidence_id') IN (SELECT value FROM json_each(?))
+       ORDER BY e.episode_id ASC, e.revision ASC`,
+    ).bind(
+      env.WEBDAV_ROOT,
+      JSON.stringify(episodeIds),
+      JSON.stringify([...wantedEvidenceIds]),
+    ).all<{ episode_id: string; revision: number; evidence: string }>(),
+  );
+  const byEpisode = new Map<string, Array<{ revision: number; item: Evidence }>>();
+  for (const row of priorRows.results) {
+    const item = evidenceSchema.parse(JSON.parse(row.evidence));
+    let list = byEpisode.get(row.episode_id);
+    if (!list) { list = []; byEpisode.set(row.episode_id, list); }
+    list.push({ revision: row.revision, item });
+  }
+  return entries.map(entry => {
+    if (entry.revision <= 1) return entry.items;
+    const originals = new Map<string, Evidence>();
+    for (const prior of byEpisode.get(entry.episodeId) ?? []) {
+      if (prior.revision < entry.revision && !originals.has(prior.item.evidence_id)) {
+        originals.set(prior.item.evidence_id, prior.item);
+      }
     }
-    return original;
+    return canonicalizeEpisodeEvidence(entry.items, originals, false);
   });
+}
+function sanitizeEpisodeFields(episode: Episode): Episode {
+  return {
+    ...episode,
+    title: sanitizeUntrustedText(episode.title),
+    context: sanitizeUntrustedText(episode.context),
+    events: episode.events.map(sanitizeUntrustedText),
+    thoughts: episode.thoughts.map(sanitizeUntrustedText),
+    emotions: episode.emotions.map(sanitizeUntrustedText),
+    decisions: episode.decisions.map(d => ({ ...d, text: sanitizeUntrustedText(d.text) })),
+    open_questions: episode.open_questions.map(sanitizeUntrustedText),
+    changes: episode.changes.map(sanitizeUntrustedText),
+  };
+}
+function sanitizeEvidenceItem(item: Evidence): Evidence {
+  return {
+    ...item,
+    content: sanitizeUntrustedText(item.content),
+    source: {
+      ...item.source,
+      ...(item.source.source_window !== undefined ? { source_window: sanitizeUntrustedText(item.source.source_window) } : {}),
+    },
+  };
 }
 async function syncEpisodeRow(env: SearchEnv, row: EpisodeRow, fetcher: typeof fetch) {
   const db = database(env), episode = JSON.parse(row.payload) as Episode;
@@ -424,17 +495,30 @@ export async function recallEpisodes(env: SearchEnv, raw: unknown): Promise<Epis
     .bind(env.WEBDAV_ROOT, from, to, topic, topic, status, status, query, query, query, value.limit + 1, value.offset).all<EpisodeRow>());
   const hasMore = rows.results.length > value.limit;
   const pageRows = rows.results.slice(0, value.limit);
-  const matches = await Promise.all(pageRows.map(async row => {
-    const parsed = JSON.parse(row.payload) as Episode;
+  const parsedRows = pageRows.map(row => ({
+    row,
+    parsed: JSON.parse(row.payload) as Episode,
+    rawEvidence: JSON.parse(row.evidence_payload) as Evidence[],
+  }));
+  const resolvedEvidence = value.detail === 'full'
+    ? await effectiveEpisodeEvidenceBatch(
+      env,
+      parsedRows.map(({ row, rawEvidence }) => ({
+        episodeId: row.episode_id,
+        revision: row.revision,
+        items: rawEvidence,
+      })),
+    )
+    : [];
+  const matches = parsedRows.map(({ row, parsed, rawEvidence }, index) => {
     const path = episodeRecordPath(parsed, row.revision);
     if (value.detail === 'summary') {
-      const rawEvidence = JSON.parse(row.evidence_payload) as Evidence[];
       return {
         episode_id: parsed.episode_id,
-        title: parsed.title,
+        title: sanitizeUntrustedText(parsed.title),
         period: parsed.period,
         status: parsed.status,
-        context: parsed.context,
+        context: sanitizeUntrustedText(parsed.context),
         tags: parsed.tags,
         revision: row.revision,
         capture_id: row.capture_id,
@@ -444,9 +528,10 @@ export async function recallEpisodes(env: SearchEnv, raw: unknown): Promise<Epis
         occurred_at: row.period_start,
       };
     }
-    const evidence = await retryOnBusy(() => effectiveEpisodeEvidence(env, row.episode_id, row.revision, JSON.parse(row.evidence_payload) as Evidence[], false));
-    return { ...parsed, revision: row.revision, capture_id: row.capture_id, evidence, path, evidence_paths: evidence.map(evidencePath), vault_synced: !!row.vault_synced, occurred_at: row.period_start };
-  }));
+    const evidence = resolvedEvidence[index].map(sanitizeEvidenceItem);
+    const cleanEpisode = sanitizeEpisodeFields(parsed);
+    return { ...cleanEpisode, revision: row.revision, capture_id: row.capture_id, evidence, path, evidence_paths: evidence.map(evidencePath), vault_synced: !!row.vault_synced, occurred_at: row.period_start };
+  });
   return {
     query: value.query ?? null,
     topic: value.topic || null,
