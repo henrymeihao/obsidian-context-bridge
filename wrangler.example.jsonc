@@ -35,5 +35,23 @@
     "crons": [
       "* * * * *"
     ]
-  }
+  },
+  "ratelimits": [
+    {
+      "name": "OAUTH_REGISTER_LIMITER",
+      "namespace_id": "1001",
+      "simple": {
+        "limit": 10,
+        "period": 60
+      }
+    },
+    {
+      "name": "OAUTH_AUTHORIZE_LIMITER",
+      "namespace_id": "1002",
+      "simple": {
+        "limit": 20,
+        "period": 60
+      }
+    }
+  ]
 }

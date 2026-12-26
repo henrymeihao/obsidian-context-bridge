@@ -21,8 +21,33 @@ import { registerWorkingContext, WORK_SCOPE, type WorkingEnv } from './working-c
 interface Env extends SyncEnv, SemanticEnv, WorkingEnv {
   OAUTH_KV: KVNamespace;
   OAUTH_PROVIDER: OAuthHelpers;
+  OAUTH_REGISTER_LIMITER?: RateLimit;
+  OAUTH_AUTHORIZE_LIMITER?: RateLimit;
   PUBLIC_ORIGIN: string;
   OWNER_KEY_SHA256: string;
+}
+async function checkOAuthRateLimit(req: Request, env: Env, pathname: string): Promise<Response | null> {
+  if (req.method === 'OPTIONS') return null;
+  const ip = req.headers.get('cf-connecting-ip')?.trim() || 'unknown';
+  if (pathname === '/oauth/register' && env.OAUTH_REGISTER_LIMITER) {
+    const { success } = await env.OAUTH_REGISTER_LIMITER.limit({ key: `ocb:register:${ip}` });
+    if (!success) {
+      return Response.json(
+        { error: 'too_many_requests', error_description: 'Too many client registration requests. Retry after 60 seconds.' },
+        { status: 429, headers: { 'Retry-After': '60', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' } },
+      );
+    }
+  }
+  if (pathname === '/authorize' && env.OAUTH_AUTHORIZE_LIMITER) {
+    const { success } = await env.OAUTH_AUTHORIZE_LIMITER.limit({ key: `ocb:authorize:${ip}` });
+    if (!success) {
+      return new Response('Too many authorization requests. Retry after 60 seconds.', {
+        status: 429,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Retry-After': '60', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' },
+      });
+    }
+  }
+  return null;
 }
 async function clearMetaIfPresent(db: D1Database, key: string) {
   const exists = await db.prepare('SELECT 1 FROM index_meta WHERE key=?').bind(key).first();
@@ -283,7 +308,10 @@ export default {
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     if (!env.PUBLIC_ORIGIN || env.PUBLIC_ORIGIN.includes('REPLACE')) return new Response('Configure PUBLIC_ORIGIN first.', { status: 503 });
     const origin = new URL(env.PUBLIC_ORIGIN).origin;
-    if (new URL(req.url).origin !== origin) return new Response('Invalid host', { status: 400 });
+    const reqUrl = new URL(req.url);
+    if (reqUrl.origin !== origin) return new Response('Invalid host', { status: 400 });
+    const limited = await checkOAuthRateLimit(req, env, reqUrl.pathname);
+    if (limited) return limited;
     const provider = new OAuthProvider<Env>({
       apiRoute: '/mcp',
       apiHandler: { async fetch(request, bindings, context) {

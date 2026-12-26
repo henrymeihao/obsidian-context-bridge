@@ -291,3 +291,57 @@ test('fresh OAuth + PKCE + MCP read, scoped append and idempotent retry', async 
   activity.sql.close();
  } finally {globalThis.fetch=originalFetch;}
 });
+
+test('IP rate limits throttle /oauth/register and /authorize without writing KV', async () => {
+ const origin='https://bridge.example', data=new Map();
+ let kvPuts=0;
+ const kv={
+  async get(k,t) { const r=data.get(k); return r ? (t==='json'||t?.type==='json' ? JSON.parse(r.value) : r.value) : null; },
+  async put(k,v,o) { kvPuts++; data.set(k,{value:v,metadata:o?.metadata}); },
+  async delete(k) { data.delete(k); },
+  async list(o) { return {keys:[...data].filter(([k])=>k.startsWith(o?.prefix||'')).map(([name,r])=>({name,metadata:r.metadata})),list_complete:true,cursor:''}; }
+ };
+ const makeLimiter=(max)=>{
+  const counts=new Map();
+  return {
+   async limit({key}) {
+    const next=(counts.get(key)||0)+1;
+    counts.set(key,next);
+    return {success:next<=max};
+   }
+  };
+ };
+ const env={
+  PUBLIC_ORIGIN:origin, OAUTH_KV:kv, WEBDAV_ROOT:'example', ALLOWED_NOTES:'测试.md',
+  WEBDAV_USERNAME:'fixture', WEBDAV_PASSWORD:'fixture', OWNER_KEY_SHA256:'0'.repeat(64),
+  OAUTH_REGISTER_LIMITER:makeLimiter(2),
+  OAUTH_AUTHORIZE_LIMITER:makeLimiter(2),
+ };
+ const ctx=()=>({waitUntil(){},passThroughOnException(){},props:{}});
+ const req=(p,init={})=>worker.fetch(new Request(origin+p,init),env,ctx());
+ const regBody=JSON.stringify({client_name:'rate-test',redirect_uris:['https://client.example/cb'],token_endpoint_auth_method:'none',grant_types:['authorization_code'],response_types:['code']});
+
+ // OPTIONS preflight is not rate-limited.
+ assert.notEqual((await req('/oauth/register',{method:'OPTIONS',headers:{'cf-connecting-ip':'198.51.100.1'}})).status,429);
+ // First two registrations from same IP succeed; third is blocked before writing KV.
+ assert.equal((await req('/oauth/register',{method:'POST',headers:{'content-type':'application/json','cf-connecting-ip':'198.51.100.1'},body:regBody})).status,201);
+ assert.equal((await req('/oauth/register',{method:'POST',headers:{'content-type':'application/json','cf-connecting-ip':'198.51.100.1'},body:regBody})).status,201);
+ const putsBeforeBlock=kvPuts;
+ const blockedReg=await req('/oauth/register',{method:'POST',headers:{'content-type':'application/json','cf-connecting-ip':'198.51.100.1'},body:regBody});
+ assert.equal(blockedReg.status,429);
+ assert.equal(blockedReg.headers.get('retry-after'),'60');
+ assert.equal(blockedReg.headers.get('cache-control'),'no-store');
+ assert.equal((await blockedReg.json()).error,'too_many_requests');
+ assert.equal(kvPuts,putsBeforeBlock,'blocked registration must not write KV');
+ // Different IP has its own bucket.
+ assert.equal((await req('/oauth/register',{method:'POST',headers:{'content-type':'application/json','cf-connecting-ip':'198.51.100.2'},body:regBody})).status,201);
+
+ // /authorize rate limit blocks after cap while leaving /health and /mcp unaffected.
+ assert.notEqual((await req('/authorize',{method:'GET',headers:{'cf-connecting-ip':'198.51.100.9'}})).status,429);
+ assert.notEqual((await req('/authorize',{method:'POST',headers:{'cf-connecting-ip':'198.51.100.9'}})).status,429);
+ const blockedAuth=await req('/authorize',{method:'POST',headers:{'cf-connecting-ip':'198.51.100.9'}});
+ assert.equal(blockedAuth.status,429);
+ assert.equal(blockedAuth.headers.get('retry-after'),'60');
+ assert.equal((await req('/health',{headers:{'cf-connecting-ip':'198.51.100.9'}})).status,200);
+ assert.equal((await req('/mcp',{method:'POST',headers:{'cf-connecting-ip':'198.51.100.9'}})).status,401);
+});
