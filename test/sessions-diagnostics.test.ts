@@ -212,7 +212,7 @@ test('getBridgeDiagnostics reports clean healthy DB, exact warning codes on unhe
     SEARCH_DB: db,
   };
   const healthy = await getBridgeDiagnostics(healthyEnv);
-  assert.equal(healthy.version, '1.1.0');
+  assert.equal(healthy.version, '1.1.1');
   assert.deepEqual(healthy.warnings, []);
   assert.deepEqual(healthy.tables, {
     notes_total: 1,
@@ -418,14 +418,14 @@ test('real Miniflare workerd serves /health v1.1.0, MCP get_bridge_diagnostics w
     await db.prepare("INSERT OR REPLACE INTO index_meta(key,value) VALUES('sync_state',?)")
       .bind(JSON.stringify({ generation: nowIso, queue: [], pending: [], complete: true, skipped: [], truncatedDirCount: 0 })).run();
 
-    // 1. /health reports version 1.1.0
+    // 1. /health reports version 1.1.1
     const healthRes = await mf.dispatchFetch('https://fixture.invalid/health');
     assert.equal(healthRes.status, 200);
     const health = await healthRes.json() as { status: string; version: string };
     assert.equal(health.status, 'ok');
-    assert.equal(health.version, '1.1.0');
+    assert.equal(health.version, '1.1.1');
 
-    // 2. MCP initialize reports serverInfo.version === '1.1.0'
+    // 2. MCP initialize reports serverInfo.version === '1.1.1'
     const rpc = async (path: string, method: string, params: Record<string, unknown>) => {
       const res = await mf.dispatchFetch(`https://fixture.invalid${path}`, {
         method: 'POST',
@@ -437,7 +437,7 @@ test('real Miniflare workerd serves /health v1.1.0, MCP get_bridge_diagnostics w
     };
 
     const init = await rpc('/mcp', 'initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
-    assert.equal(init.result.serverInfo.version, '1.1.0');
+    assert.equal(init.result.serverInfo.version, '1.1.1');
 
     // 3. tools/list exposes read-only get_bridge_diagnostics
     const listed = await rpc('/mcp', 'tools/list', {});
@@ -449,7 +449,7 @@ test('real Miniflare workerd serves /health v1.1.0, MCP get_bridge_diagnostics w
     const call = await rpc('/mcp', 'tools/call', { name: 'get_bridge_diagnostics', arguments: {} });
     assert.ok(!call.result.isError, JSON.stringify(call));
     const report = JSON.parse(call.result.content[0].text);
-    assert.equal(report.version, '1.1.0');
+    assert.equal(report.version, '1.1.1');
     assert.deepEqual(report.warnings, []);
     assert.equal(report.sessions.read_sessions_configured, true);
     assert.equal(report.sessions.d1_sessions_supported, true);
@@ -728,7 +728,7 @@ test('scheduled() runs FTS backfill and semantic vector sync sequentially before
     const rpc = await mcpRes.json() as any;
     assert.ok(!rpc.result.isError, JSON.stringify(rpc));
     const diag = JSON.parse(rpc.result.content[0].text);
-    assert.equal(diag.version, '1.1.0');
+    assert.equal(diag.version, '1.1.1');
     assert.equal(diag.tables.user_notes, 3);
     assert.equal(diag.indexes.notes_fts.ready, true);
     assert.deepEqual(diag.warnings, []);

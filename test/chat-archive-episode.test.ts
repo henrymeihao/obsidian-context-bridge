@@ -141,6 +141,14 @@ test('MCP tools expose the authorized end-to-end capture and recall path', async
   const evidenceOnly=await f.tool('recall_episodes',{query:'我还没有决定，只是想先比较信息',topic:'pottery'});
   assert.equal(evidenceOnly.matches[0].episode_id,episode.episode_id);
   assert.equal(evidenceOnly.candidate_truncated,false);
+  const browsed=await f.tool('recall_episodes',{from:'2026-12-01',to:'2026-12-31',detail:'summary',limit:20});
+  assert.equal(browsed.query,null);
+  assert.equal(browsed.detail,'summary');
+  assert.equal(browsed.matches.length,1);
+  assert.equal(browsed.matches[0].episode_id,episode.episode_id);
+  assert.equal(browsed.matches[0].evidence_count,evidence.length);
+  assert.equal('evidence' in browsed.matches[0],false);
+  assert.equal(browsed.next_offset,null);
   } finally { await f.dispose(); }
 });
 
@@ -171,7 +179,7 @@ test('overlapping windows reuse immutable messages, reject conflicts atomically 
   assert.equal((await save('window_04',messages)).deduplicated,true);
 });
 
-test('literal episode query is mandatory and topic independently filters tags', async () => {
+test('literal episode query filters narrative/evidence, and omitting query browses by time range, status, detail and pagination', async () => {
   const f=fixture();
   await captureEpisode(f.env,{capture_id:'cap_episode_01',episode,evidence},scopes,f.fetcher);
   const count=async(query:string,topic?:string)=>(await recallEpisodes(f.env,{query,topic})).matches.length;
@@ -183,6 +191,59 @@ test('literal episode query is mandatory and topic independently filters tags', 
   assert.equal(await count('不相干','pottery'),0);
   assert.equal(await count('DECISION'),1);
   assert.equal(await count('%'),0);
+  // Empty/whitespace query is still rejected; omit query explicitly to browse.
+  await assert.rejects(() => recallEpisodes(f.env, { query: '   ' }));
+  await assert.rejects(() => recallEpisodes(f.env, { from: '2026-02-30' }));
+  await assert.rejects(() => recallEpisodes(f.env, { from: '2026-12-25', to: '2026-12-20' }));
+
+  const secondEp = {
+    ...episode,
+    episode_id: 'ep_synthetic_run_2',
+    title: '傍晚慢跑体验',
+    period: { start: '2026-12-26', end: '2026-12-26' },
+    status: 'resolved' as const,
+    tags: ['running', 'health'],
+  };
+  const thirdEp = {
+    ...episode,
+    episode_id: 'ep_synthetic_nov_3',
+    title: '十一月阅读计划',
+    period: { start: '2026-11-15', end: '2026-11-15' },
+    status: 'dormant' as const,
+    tags: ['reading'],
+  };
+  await captureEpisode(f.env, { capture_id: 'cap_episode_02', episode: secondEp, evidence }, scopes, f.fetcher);
+  await captureEpisode(f.env, { capture_id: 'cap_episode_03', episode: thirdEp, evidence }, scopes, f.fetcher);
+  await captureEpisode(f.env, { capture_id: 'cap_episode_02_r2', revision: 2, episode: { ...secondEp, title: '傍晚慢跑体验更新' }, evidence }, scopes, f.fetcher);
+
+  // Queryless chronological listing across December only (YYYY-MM-DD bounds).
+  const dec = await recallEpisodes(f.env, { from: '2026-12-01', to: '2026-12-31', detail: 'summary' });
+  assert.equal(dec.query, null);
+  assert.equal(dec.detail, 'summary');
+  assert.deepEqual(dec.matches.map((m: any) => m.episode_id), ['ep_synthetic_run_2', 'ep_synthetic_pottery_1']);
+  assert.equal(dec.matches[0].revision, 2);
+  assert.equal(dec.matches[0].evidence_count, evidence.length);
+  assert.equal('evidence' in dec.matches[0], false);
+  assert.equal(dec.next_offset, null);
+
+  // ISO-8601 datetime bounds remain supported alongside status filter.
+  const ongoing = await recallEpisodes(f.env, { from: '2026-12-01T00:00:00Z', to: '2026-12-31T23:59:59Z', status: 'ongoing' });
+  assert.deepEqual(ongoing.matches.map((m: any) => m.episode_id), ['ep_synthetic_pottery_1']);
+  assert.equal(ongoing.matches[0].evidence.length, evidence.length);
+
+  // Pagination across all current episodes.
+  const page1 = await recallEpisodes(f.env, { detail: 'summary', limit: 2, offset: 0 });
+  assert.deepEqual(page1.matches.map((m: any) => m.episode_id), ['ep_synthetic_run_2', 'ep_synthetic_pottery_1']);
+  assert.equal(page1.candidate_truncated, true);
+  assert.equal(page1.next_offset, 2);
+  const page2 = await recallEpisodes(f.env, { detail: 'summary', limit: 2, offset: 2 });
+  assert.deepEqual(page2.matches.map((m: any) => m.episode_id), ['ep_synthetic_nov_3']);
+  assert.equal(page2.candidate_truncated, false);
+  assert.equal(page2.next_offset, null);
+
+  // Timeline mode without query lists all revisions.
+  const timeline = await recallEpisodes(f.env, { from: '2026-12-26', to: '2026-12-26', mode: 'timeline', detail: 'summary' });
+  assert.deepEqual(timeline.matches.map((m: any) => m.revision), [2, 1]);
 });
 
 test('Episode Recall finds Evidence-only literal content without matching source metadata or mixing topic filters', async () => {

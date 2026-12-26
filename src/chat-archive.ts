@@ -341,29 +341,127 @@ export async function captureExperience(env: SearchEnv, raw: unknown, scopes: st
   for (const submission of value.episodes) episodes.push(await captureEpisode(env, submission, scopes, fetcher));
   return { archive, episodes, extracted: episodes.length, capture_boundary: archive?.boundary || null };
 }
+const isoDateTime = z.string().datetime({ offset: true });
+function isEpisodeDateBound(value: string) {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    const parsed = new Date(value + 'T00:00:00.000Z');
+    return !Number.isNaN(parsed.valueOf()) && parsed.toISOString().slice(0, 10) === value;
+  }
+  return isoDateTime.safeParse(value).success;
+}
+function parseEpisodeDateBound(value: string, edge: 'from' | 'to') {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    return { date: value, ms: Date.parse(value + (edge === 'from' ? 'T00:00:00.000Z' : 'T23:59:59.999Z')) };
+  }
+  return { date: new Date(value).toISOString().slice(0, 10), ms: Date.parse(value) };
+}
+const episodeDateBound = z.string().trim().min(10).max(40).refine(isEpisodeDateBound, 'Use YYYY-MM-DD or ISO-8601 datetime with timezone offset.');
 export const recallEpisodesSchema = z.object({
-  query: z.string().trim().min(1).max(500),
+  query: z.string().trim().min(1).max(500).optional().describe('Optional literal phrase to match in Episode narrative or Evidence content. Omit to list Episodes chronologically by time range, topic or status.'),
   topic: z.string().trim().min(1).max(120).optional(),
-  from: z.string().datetime({ offset: true }).optional(),
-  to: z.string().datetime({ offset: true }).optional(),
+  status: z.enum(['emerging', 'ongoing', 'resolved', 'dormant']).optional(),
+  from: episodeDateBound.optional().describe('Optional start date/time inclusive (YYYY-MM-DD or ISO-8601 datetime with offset).'),
+  to: episodeDateBound.optional().describe('Optional end date/time inclusive (YYYY-MM-DD or ISO-8601 datetime with offset).'),
   mode: z.enum(['current', 'timeline']).default('current'),
-  limit: z.number().int().min(1).max(30).default(10),
-}).strict().refine(value => !value.from || !value.to || Date.parse(value.from) <= Date.parse(value.to), 'Invalid episode time range.');
-export async function recallEpisodes(env: SearchEnv, raw: unknown) {
+  detail: z.enum(['full', 'summary']).default('full').describe('Use summary for compact chronological listings without inline Evidence bodies.'),
+  limit: z.number().int().min(1).max(100).default(10),
+  offset: z.number().int().min(0).max(10000).default(0),
+}).strict().refine(value => !value.from || !value.to || parseEpisodeDateBound(value.from, 'from').ms <= parseEpisodeDateBound(value.to, 'to').ms, 'Invalid episode time range.');
+export interface EpisodeSummaryMatch {
+  episode_id: string;
+  title: string;
+  period: Episode['period'];
+  status: Episode['status'];
+  context: string;
+  tags: string[];
+  revision: number;
+  capture_id: string;
+  evidence_count: number;
+  path: string;
+  vault_synced: boolean;
+  occurred_at: string;
+}
+export type EpisodeFullMatch = Episode & {
+  revision: number;
+  capture_id: string;
+  evidence: Evidence[];
+  path: string;
+  evidence_paths: string[];
+  vault_synced: boolean;
+  occurred_at: string;
+};
+export interface EpisodeRecallResult<TMatch> {
+  query: string | null;
+  topic: string | null;
+  status: Episode['status'] | null;
+  from: string | null;
+  to: string | null;
+  mode: 'current' | 'timeline';
+  detail: 'full' | 'summary';
+  offset: number;
+  next_offset: number | null;
+  candidate_truncated: boolean;
+  matches: TMatch[];
+  insufficient_evidence: boolean;
+  coverage: string;
+}
+export async function recallEpisodes(env: SearchEnv, raw: z.input<typeof recallEpisodesSchema> & { detail: 'summary' }): Promise<EpisodeRecallResult<EpisodeSummaryMatch>>;
+export async function recallEpisodes(env: SearchEnv, raw: unknown): Promise<EpisodeRecallResult<EpisodeFullMatch>>;
+export async function recallEpisodes(env: SearchEnv, raw: unknown): Promise<EpisodeRecallResult<EpisodeSummaryMatch | EpisodeFullMatch>> {
   const value = recallEpisodesSchema.parse(raw), db = database(env);
-  const from = value.from ? new Date(value.from).toISOString().slice(0, 10) : '', to = value.to ? new Date(value.to).toISOString().slice(0, 10) : '9999-12-31';
+  const from = value.from ? parseEpisodeDateBound(value.from, 'from').date : '';
+  const to = value.to ? parseEpisodeDateBound(value.to, 'to').date : '9999-12-31';
+  const query = value.query || '';
+  const topic = value.topic || '';
+  const status = value.status || '';
   const latest = value.mode === 'current' ? `AND NOT EXISTS (SELECT 1 FROM episode_records newer WHERE newer.vault=e.vault AND newer.episode_id=e.episode_id AND newer.revision>e.revision)` : '';
   const rows = await retryOnBusy(() => db.prepare(`SELECT e.* FROM episode_records e WHERE e.vault=? AND e.period_end>=? AND e.period_start<=?
     AND (?='' OR EXISTS (SELECT 1 FROM json_each(e.tags) WHERE lower(value)=lower(?)))
-    AND (EXISTS (SELECT 1 FROM json_tree(e.payload) WHERE type='text' AND instr(lower(atom),lower(?))>0)
+    AND (?='' OR lower(json_extract(e.payload,'$.status'))=lower(?))
+    AND (?='' OR EXISTS (SELECT 1 FROM json_tree(e.payload) WHERE type='text' AND instr(lower(atom),lower(?))>0)
       OR EXISTS (SELECT 1 FROM json_each(e.evidence_payload) ev WHERE instr(lower(json_extract(ev.value,'$.content')),lower(?))>0)) ${latest}
-    ORDER BY e.period_start DESC,e.episode_id,e.revision DESC LIMIT ?`)
-    .bind(env.WEBDAV_ROOT, from, to, value.topic || '', value.topic || '', value.query, value.query, value.limit + 1).all<EpisodeRow>());
-  const matches = await Promise.all(rows.results.slice(0, value.limit).map(async row => {
+    ORDER BY e.period_start DESC,e.episode_id,e.revision DESC LIMIT ? OFFSET ?`)
+    .bind(env.WEBDAV_ROOT, from, to, topic, topic, status, status, query, query, query, value.limit + 1, value.offset).all<EpisodeRow>());
+  const hasMore = rows.results.length > value.limit;
+  const pageRows = rows.results.slice(0, value.limit);
+  const matches = await Promise.all(pageRows.map(async row => {
+    const parsed = JSON.parse(row.payload) as Episode;
+    const path = episodeRecordPath(parsed, row.revision);
+    if (value.detail === 'summary') {
+      const rawEvidence = JSON.parse(row.evidence_payload) as Evidence[];
+      return {
+        episode_id: parsed.episode_id,
+        title: parsed.title,
+        period: parsed.period,
+        status: parsed.status,
+        context: parsed.context,
+        tags: parsed.tags,
+        revision: row.revision,
+        capture_id: row.capture_id,
+        evidence_count: rawEvidence.length,
+        path,
+        vault_synced: !!row.vault_synced,
+        occurred_at: row.period_start,
+      };
+    }
     const evidence = await retryOnBusy(() => effectiveEpisodeEvidence(env, row.episode_id, row.revision, JSON.parse(row.evidence_payload) as Evidence[], false));
-    return { ...JSON.parse(row.payload), revision: row.revision, capture_id: row.capture_id, evidence, path: episodeRecordPath(JSON.parse(row.payload) as Episode, row.revision), evidence_paths: evidence.map(evidencePath), vault_synced: !!row.vault_synced, occurred_at: row.period_start };
+    return { ...parsed, revision: row.revision, capture_id: row.capture_id, evidence, path, evidence_paths: evidence.map(evidencePath), vault_synced: !!row.vault_synced, occurred_at: row.period_start };
   }));
-  return { query: value.query, topic: value.topic || null, mode: value.mode, candidate_truncated: rows.results.length > value.limit, matches, insufficient_evidence: rows.results.length === 0, coverage: 'Only submitted Episodes and their supplied Evidence are searchable. This tool does not inspect unseen chats or reconstruct omitted messages.' };
+  return {
+    query: value.query ?? null,
+    topic: value.topic || null,
+    status: value.status || null,
+    from: value.from || null,
+    to: value.to || null,
+    mode: value.mode,
+    detail: value.detail,
+    offset: value.offset,
+    next_offset: hasMore ? value.offset + value.limit : null,
+    candidate_truncated: hasMore,
+    matches,
+    insufficient_evidence: pageRows.length === 0,
+    coverage: 'Only submitted Episodes and their supplied Evidence are searchable. This tool does not inspect unseen chats or reconstruct omitted messages.',
+  };
 }
 export async function syncEpisodes(env: SearchEnv, fetcher: typeof fetch = fetch) {
   const db = database(env);

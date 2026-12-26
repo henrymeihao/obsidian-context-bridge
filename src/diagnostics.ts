@@ -18,7 +18,7 @@ export type DiagnosticWarning =
   | 'root_mismatch';
 
 export interface BridgeDiagnostics {
-  version: '1.1.0';
+  version: '1.1.1';
   observed_at: string;
   tables: {
     notes_total: number;
@@ -313,7 +313,7 @@ export async function getBridgeDiagnostics(env: DiagnosticsEnv): Promise<BridgeD
   }
 
   return {
-    version: '1.1.0',
+    version: '1.1.1',
     observed_at: new Date().toISOString(),
     tables: {
       notes_total: notesTotal,

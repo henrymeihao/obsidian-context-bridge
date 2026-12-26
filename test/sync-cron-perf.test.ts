@@ -385,7 +385,7 @@ test('scheduled() runs sequentially with independent rejection isolation, guards
   assert.equal(healthRes.status, 200);
   const healthBody = await healthRes.json() as { version: string; status: string };
   assert.equal(healthBody.status, 'ok');
-  assert.equal(healthBody.version, '1.1.0');
+  assert.equal(healthBody.version, '1.1.1');
 
   // 2. Sequential execution order & zero overlap + idle guards
   const sql = new DatabaseSync(':memory:');
