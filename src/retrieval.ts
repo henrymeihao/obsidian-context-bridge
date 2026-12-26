@@ -7,6 +7,7 @@ import {indexStatus,type SearchEnv} from './search.js';
 import {queryTerms,candidateTerms,normalizeRecallText,compileRelevance,contentGrams} from './recall-query.js';
 import {readStage} from './read-diagnostics.js';
 import {automatic,semanticSupplement,type SemanticEnv} from './semantic-lite.js';
+import {generatedMirrorSql} from './mirrors.js';
 
 export const retrievalSchema=z.object({...recallSchema.shape,mode:z.enum(['current','timeline']).optional(),detail:z.enum(['summary','context']).optional(),strategy:z.enum(['auto','lexical']).default('auto'),
  semantic_budget_bytes:z.number().int().min(0).max(2048).optional().describe('Separate byte cap for one supplementary record outside matches. Set 0 to opt out. With owner-enabled automatic ranking, eligible questions and filtered Memory or project Activity summaries may be sent to Cloudflare Workers AI. Never include sensitive or third-party information.')}).strict()
@@ -182,7 +183,7 @@ export async function retrieveContext(env:SearchEnv & SemanticEnv,raw:RetrievalO
     (WITH folded_path AS MATERIALIZED (SELECT lower(notes.path) AS head)
      SELECT COALESCE(SUM(json_extract(value,'$.weight')),0) FROM folded_path CROSS JOIN json_each(?) WHERE instr(folded_path.head,json_extract(value,'$.term'))>0) AS lexical
     FROM notes
-    WHERE NOT (path LIKE 'Agent共享/活动记录/%' OR path LIKE 'Agent共享/个人记忆/%' OR path LIKE 'Agent共享/项目/%' OR path='Agent共享/最近动态.md')
+    WHERE NOT ${generatedMirrorSql('notes.path')}
     AND (?='[]' OR EXISTS(SELECT 1 FROM json_each(?) WHERE ${focusMatch('notes.path')} OR ${focusMatch('notes.content')}))
     AND (?='[]' OR EXISTS(SELECT 1 FROM json_each(?) WHERE instr(lower(notes.path),value)>0 OR instr(lower(notes.content),value)>0))${filenameTimeSql}
     ) SELECT path,modified,indexed_at,bytes,lexical FROM filename_candidates WHERE lexical>0 ORDER BY lexical DESC,path LIMIT 33`).bind(JSON.stringify(tokens),JSON.stringify(focus),JSON.stringify(focus),JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),...filenameTimeParams).all<{path:string;modified:string|null;indexed_at:string;lexical:number;bytes:number}>());
@@ -274,7 +275,7 @@ export async function retrieveContext(env:SearchEnv & SemanticEnv,raw:RetrievalO
  if(!eligible.length&&intent==='project-continuation')gaps.push('No unambiguous project ID matched the question; no project state was inferred.');
  const scopedProjects=subject.length?subject.map(p=>p.project):o.topics??[];
  const semantic:Partial<Awaited<ReturnType<typeof semanticSupplement>>> = budget&&!o.as_of&&env.SEMANTIC_LITE==='enabled'&&(!resolvedNamed.length||subject.length)
-  ?await semanticSupplement({env,baseline,matches,projects:scopedProjects,budget}):{};
+  ?await semanticSupplement({env,baseline,matches,projects:scopedProjects,budget,types:o.types,from:o.from,to:o.to}):{};
  return {...baseline,...semantic,corrections:corrections.slice(0,50).map(c=>({...c,path:activityPath(c.event_id)})),query:q,matches,insufficient_evidence:matches.length===0,candidate_truncated:anyTruncated,conflicts:baseline.conflicts||matches.some(h=>h.conflict),
   ...(compactActivity?{project_context:compactActivity}:{}),source_verifications:verifications,routing:{strategy:'auto',intent,projects:eligible.map(p=>p.project),steps,gaps:[...new Set(gaps)],limits:{recall_passes:3,live_reads:2,activity_lookups:1},planner:'Bounded rule-based routing over the question and source catalog; round-robin fusion across evidence routes, not a semantic model. Explicit filters remain in force.'}};
 }

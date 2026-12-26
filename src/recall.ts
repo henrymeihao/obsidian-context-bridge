@@ -5,6 +5,8 @@ import { indexStatus, sourceReference, type SearchEnv } from './search.js';
 import {ReadFailure,readStage,type ReadStage} from './read-diagnostics.js';
 import { episodeRecordPath } from './chat-archive.js';
 import type { Episode } from './experience.js';
+import { generatedMirrorSql } from './mirrors.js';
+import { buildFtsMatch } from './notes-fts.js';
 
 export const recallSchema=z.object({query:z.string().trim().min(1).max(500),focus:z.array(z.string().trim().min(2).max(80)).min(1).max(8).optional().describe('Optional literal topic/entity alternatives. At least one must occur in source text or title before candidate limiting. Preserve user entities; not a semantic rewrite. Omit for broad discovery; no matches means unknown coverage.'),topics:z.array(z.string().regex(/^[a-z0-9][a-z0-9_-]{1,79}$/)).max(12).optional(),types:z.array(memoryTypes).max(6).optional(),
   from:z.string().datetime({offset:true}).optional(),to:z.string().datetime({offset:true}).optional(),
@@ -81,22 +83,27 @@ export async function recallMemory(env:SearchEnv,raw:RecallOptions,execution:Rec
   // Materialize once: SQLite otherwise repeats the correlated lexical expression in WHERE/ORDER BY.
   // json_each also has a "path" column: always qualify the note path in correlated subqueries.
   const hasNoteTime=from!==''||to!=='9999';
-  const noteTimeSql=hasNoteTime?`${time("COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',modified),indexed_at)")} AND `:'';
+  const noteTimeSql=hasNoteTime?`${time("COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ',notes.modified),notes.indexed_at)")} AND `:'';
   const noteTimeParams=hasNoteTime?[from,to]:[];
+  const mirrorSql=generatedMirrorSql('notes.path');
   stage='notes_sql';
   let noteReused=false;
   const readNotes=()=>{
+   const ftsMatch=freshness.ftsReady?buildFtsMatch(tokens):null;
+   const fromNotes=ftsMatch
+    ?'FROM notes_fts JOIN notes ON notes.path=notes_fts.path WHERE notes_fts.atoms MATCH ? AND '
+    :'FROM notes WHERE ';
    const sql=`WITH candidates AS MATERIALIZED (
-    SELECT path,modified,indexed_at,substr(content,1,${previewChars}) ${previewChars?`|| ' ' || CASE WHEN instr(lower_content,'phase')>0 THEN substr(content,instr(lower_content,'phase'),20) ELSE '' END || ' ' || CASE WHEN instr(lower_content,'stage')>0 THEN substr(content,instr(lower_content,'stage'),20) ELSE '' END`:''} AS preview,
+    SELECT notes.path,notes.modified,notes.indexed_at,substr(notes.content,1,${previewChars}) ${previewChars?`|| ' ' || CASE WHEN instr(notes.lower_content,'phase')>0 THEN substr(notes.content,instr(notes.lower_content,'phase'),20) ELSE '' END || ' ' || CASE WHEN instr(notes.lower_content,'stage')>0 THEN substr(notes.content,instr(notes.lower_content,'stage'),20) ELSE '' END`:''} AS preview,
     (WITH prepared_note AS MATERIALIZED (SELECT CASE WHEN notes.lower_content='' THEN lower(notes.content) ELSE notes.lower_content END AS body,lower(notes.path) AS head)
       SELECT json_object('score',COALESCE(SUM((CASE WHEN ${match('prepared_note.head',true)} THEN 16 ELSE 1 END)*json_extract(value,'$.weight')),0),
       'matched',COALESCE(group_concat(json_extract(value,'$.term'),char(10)),'')) FROM prepared_note CROSS JOIN json_each(?) WHERE ${match('prepared_note.body',true)} OR ${match('prepared_note.head',true)}) AS evidence
-    FROM notes WHERE ${noteTimeSql}(?='[]' OR EXISTS (SELECT 1 FROM json_each(?) WHERE instr(lower(notes.path),value)>0 OR instr(lower(notes.content),value)>0))
-    AND NOT (path='Agent共享/最近动态.md' OR path LIKE 'Agent共享/活动记录/%' OR path LIKE 'Agent共享/项目/%' OR path LIKE 'Agent共享/个人记忆/事件/%' OR path LIKE 'Agent共享/个人记忆/主题/%')
+    ${fromNotes}${noteTimeSql}(?='[]' OR EXISTS (SELECT 1 FROM json_each(?) WHERE instr(lower(notes.path),value)>0 OR instr(lower(notes.content),value)>0))
+    AND NOT ${mirrorSql}
     ${focus('notes.content','notes.path')}
     ) SELECT path,modified,indexed_at,preview,json_extract(evidence,'$.matched') AS matched,json_extract(evidence,'$.score') AS lexical
     FROM candidates WHERE lexical>0 ORDER BY lexical DESC,path LIMIT ${cap}`;
-   const params=[JSON.stringify(tokens),...noteTimeParams,JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),...focusParams];
+   const params=[JSON.stringify(tokens),...(ftsMatch?[ftsMatch]:[]),...noteTimeParams,JSON.stringify(o.topics||[]),JSON.stringify(o.topics||[]),...focusParams];
    // Reuse only within this request, with identical SQL, bindings and observed index version.
    const {observedAt,sync,...indexVersion}=freshness;
    const key=JSON.stringify([env.WEBDAV_ROOT,sql,params,indexVersion,sync?.generation]);

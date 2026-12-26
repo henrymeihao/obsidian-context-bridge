@@ -97,7 +97,7 @@ test('loopback MCP client discovers OAuth, authorizes, refreshes and replays a w
         } finally {await legacy.close();}
         await mf.setOptions(options(current,port));
         assert.equal((await mf.ready).origin,origin);
-        assert.equal((await (await fetch(origin+'/health')).json()).version,'1.0.0');
+        assert.equal((await (await fetch(origin+'/health')).json()).version,'1.1.0');
       }
       if(repeat){
         const initial=tokens.access_token;

@@ -84,3 +84,39 @@ test('v1 perf index migration 0008 is additive, repeatable, preserves data and m
  const indexSql="SELECT name,sql FROM sqlite_master WHERE type='index' AND tbl_name='shared_activity' AND sql IS NOT NULL ORDER BY name";
  assert.deepEqual(db.prepare(indexSql).all(),fresh.prepare(indexSql).all());
 });
+
+test('v1.1 FTS5 and semantic vectors migration 0009 is additive, repeatable, preserves data and matches fresh schema',t=>{
+ const db=new DatabaseSync(':memory:'),fresh=new DatabaseSync(':memory:');
+ t.after(()=>{db.close();fresh.close();});
+ const schema=readFileSync(new URL('../schema.sql',import.meta.url),'utf8');
+ const pre0009=schema.split('-- Additive v1.1.0 migration:')[0];
+ db.exec(pre0009);
+ db.prepare('INSERT INTO notes(path,content,lower_content,bytes,indexed_at) VALUES(?,?,?,?,?)').run('notes/preserved.md','Preserved body','preserved body',14,'2026-01-01T00:00:00Z');
+ db.prepare("INSERT INTO index_meta VALUES('root','fixture')").run();
+ db.prepare("INSERT INTO personal_memory(vault,memory_id,topic,type,payload,fingerprint,dedup_key,revision,occurred_at,recorded_at) VALUES('fixture','mem_preserved','demo','preference','{}','fp','dk',1,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')").run();
+ for(const name of ['notes_fts_meta','notes_fts','semantic_vectors']){
+  assert.equal(db.prepare('SELECT name FROM sqlite_master WHERE name=?').get(name),undefined);
+ }
+ const migration=readFileSync(new URL('../migrations/0009_v1_1_fts_and_vectors.sql',import.meta.url),'utf8');
+ db.exec(migration);
+ db.exec(migration);
+ fresh.exec(schema);
+ assert.equal((db.prepare('SELECT content FROM notes WHERE path=?').get('notes/preserved.md') as {content:string}).content,'Preserved body');
+ assert.equal((db.prepare("SELECT value FROM index_meta WHERE key='root'").get() as {value:string}).value,'fixture');
+ assert.equal((db.prepare("SELECT memory_id FROM personal_memory WHERE memory_id='mem_preserved'").get() as {memory_id:string}).memory_id,'mem_preserved');
+ for(const table of ['notes_fts_meta','semantic_vectors']){
+  assert.deepEqual(db.prepare(`PRAGMA table_info(${table})`).all(),fresh.prepare(`PRAGMA table_info(${table})`).all());
+  assert.deepEqual(db.prepare(`PRAGMA index_list(${table})`).all(),fresh.prepare(`PRAGMA index_list(${table})`).all());
+ }
+ assert.deepEqual(
+  db.prepare("SELECT name,sql FROM sqlite_master WHERE name IN ('notes_fts','semantic_vectors_vault_kind') ORDER BY name").all(),
+  fresh.prepare("SELECT name,sql FROM sqlite_master WHERE name IN ('notes_fts','semantic_vectors_vault_kind') ORDER BY name").all(),
+ );
+ // Verify FTS5 virtual table works and semantic_vectors CHECK constraint is enforced.
+ db.prepare('INSERT INTO notes_fts(path,atoms) VALUES(?,?)').run('notes/preserved.md','wpreserved wbody');
+ assert.deepEqual((db.prepare('SELECT path FROM notes_fts WHERE atoms MATCH ?').all('"wpreserved"') as {path:string}[]).map(r=>r.path),['notes/preserved.md']);
+ assert.throws(
+  ()=>db.prepare("INSERT INTO semantic_vectors VALUES('fixture','note','bad','topic','type','hash','model',4,X'01020304','2026-01-01T00:00:00Z')").run(),
+  /CHECK/,
+ );
+});

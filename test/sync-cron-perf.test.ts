@@ -369,7 +369,7 @@ test('syncMemories skips redundant memory_views and empty cursor writes while pr
   f.sql.close();
 });
 
-test('scheduled() runs sequentially with independent rejection isolation, guards backup/error cleanup, and /health reports 1.0.0', async () => {
+test('scheduled() runs sequentially with independent rejection isolation, guards backup/error cleanup, and /health reports 1.1.0', async () => {
   // 1. /health version check
   const healthRes = await worker.fetch(new Request('https://fixture.invalid/health'), {
     PUBLIC_ORIGIN: 'https://fixture.invalid',
@@ -385,7 +385,7 @@ test('scheduled() runs sequentially with independent rejection isolation, guards
   assert.equal(healthRes.status, 200);
   const healthBody = await healthRes.json() as { version: string; status: string };
   assert.equal(healthBody.status, 'ok');
-  assert.equal(healthBody.version, '1.0.0');
+  assert.equal(healthBody.version, '1.1.0');
 
   // 2. Sequential execution order & zero overlap + idle guards
   const sql = new DatabaseSync(':memory:');
@@ -476,7 +476,7 @@ test('scheduled() runs sequentially with independent rejection isolation, guards
   const jobs3: Promise<unknown>[] = [];
   await worker.scheduled({} as ScheduledController, { ...baseEnv, SEARCH_DB: failing.db }, { waitUntil(p: Promise<unknown>) { jobs3.push(p); }, passThroughOnException() {} } as unknown as ExecutionContext);
   const settled3 = await Promise.allSettled(jobs3);
-  assert.equal(settled3.length, 6);
+  assert.equal(settled3.length, 8);
   assert.equal(settled3[0].status, 'rejected', 'failing task must reject its own waitUntil promise');
   assert.equal(settled3.slice(1).every(r => r.status === 'fulfilled'), true, 'subsequent tasks must remain isolated and fulfill');
   assert.equal(settled3.filter(r => r.status === 'rejected').length, 1);

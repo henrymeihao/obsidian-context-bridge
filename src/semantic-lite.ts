@@ -2,17 +2,23 @@ import {z} from 'zod';
 import type {recallMemory} from './recall.js';
 import type {SearchEnv} from './search.js';
 import {contentGrams,normalizeRecallText,queryTerms} from './recall-query.js';
+import {vectorRecallCandidates} from './semantic-vectors.js';
 
 export const reranker = '@cf/baai/bge-reranker-base';
 export type RankInput = {query:string; contexts:{text:string}[]; top_k:number};
+export type EmbedInput = {text:string[]};
+// Narrow reranker contract preserves contextual typing for existing reranker-only mocks,
+// while parameter contravariance accepts Cloudflare's Workers AI binding and multi-model mocks.
 export interface SemanticEnv {
   AI?: {run(model:typeof reranker, input:RankInput, options:{signal:AbortSignal}):Promise<unknown>};
   SEMANTIC_LITE?: string;
   SEMANTIC_POLICY?: string;
   SEMANTIC_APPROVED_PAIRS?: string;
+  SEMANTIC_VECTORS?: string;
 }
 type Baseline = Awaited<ReturnType<typeof recallMemory>>;
 type Hit = Baseline['matches'][number];
+export type CompactableHit = Hit;
 const utf8 = new TextEncoder();
 const bytes = (s:string)=>utf8.encode(s).length;
 const maxCandidates = 20;
@@ -23,13 +29,13 @@ const maxMs = 1500;
 const decision = z.object({response:z.array(z.object({id:z.number().int().nonnegative(),score:z.number().finite()})).length(1)});
 
 // A separate server-only policy prevents changing the meaning of existing deployments.
-export function automatic(env:SemanticEnv) {
+export function automatic(env:Pick<SemanticEnv,'SEMANTIC_LITE'|'SEMANTIC_POLICY'|'SEMANTIC_APPROVED_PAIRS'>) {
   return env.SEMANTIC_LITE==='enabled' && env.SEMANTIC_POLICY==='filtered-v1' && !env.SEMANTIC_APPROVED_PAIRS;
 }
 
 // Defense in depth for both the question and each summary. Never send partially
 // redacted text. These checks supplement, not replace, record classification.
-function plainText(value:string) {
+export function plainText(value:string) {
   const text=value.normalize('NFKC').replace(/\p{Cf}/gu,'').trim();
   if(!text || /[\p{Cc}@\\/]|\bwww\.|\b[\w.-]+\.(?:com|cn|net|org|io|dev|md|internal)\b/iu.test(text))return false;
   if(/(?:家庭|家人|父母|伴侣|爱人|朋友|亲属|孩子|真实姓名|工资单|健康|症状|用药|医院|疾病|财务|借款|收入|存款|薪酬|开户|私钥|令牌|不外传|不上传|不要发送|不要联网|仅本地|\b(?:private|confidential|colleague|coworker|client name|family|spouse|salary|income|bank|health|medical|passport|pin|otp|do not share|local only)\b)/iu.test(text))return false;
@@ -47,7 +53,7 @@ export async function pairDigest(query:string, summary:string) {
 
 // Intersect the original scoped pass with live, non-retracted records. Never retrieve
 // new paths here. Timeline may contain old events, but not corrected/expired evidence.
-async function eligible(env:SearchEnv, hits:Hit[], at:string, filtered:boolean) {
+export async function eligible(env:SearchEnv, hits:Pick<Hit,'kind'|'id'>[], at:string, filtered:boolean) {
   const db=env.SEARCH_DB;
   if(!db||!hits.length)return new Set<string>();
   const ids=(kind:string)=>JSON.stringify(hits.filter(h=>h.kind===kind).map(h=>h.id));
@@ -60,7 +66,7 @@ async function eligible(env:SearchEnv, hits:Hit[], at:string, filtered:boolean) 
     "AND json_extract(c.payload,'$.valid_from')<=?) UNION ALL "+
     "SELECT 'activity',a.event_id FROM shared_activity a WHERE a.vault=? AND a.vault_synced=1 "+
     "AND a.event_id IN (SELECT value FROM json_each(?)) AND a.occurred_at<=? "+
-    (filtered?"AND json_extract(a.payload,'$.kind') IN ('result','progress','correction','blocker') "+
+    (filtered?"AND json_extract(a.payload,'$.kind') IN ('result','progress','decision','correction','blocker') "+
       "AND json_extract(a.payload,'$.sensitivity') IS NULL ":'')+
     "AND NOT EXISTS (SELECT 1 FROM shared_activity c WHERE c.vault=a.vault "+
     "AND json_extract(c.payload,'$.supersedes') IS NOT NULL AND CAST(json_extract(c.payload,'$.supersedes') AS TEXT)=a.event_id AND c.occurred_at<=?)"
@@ -68,14 +74,14 @@ async function eligible(env:SearchEnv, hits:Hit[], at:string, filtered:boolean) 
   return new Set(rows.results.map(r=>r.kind+':'+r.id));
 }
 
-function compact(h:Hit) {
+export function compact(h:Hit) {
   return {kind:h.kind,summary:h.summary,source:h.source,occurred_at:h.occurred_at,
     evidence:h.evidence,stance:h.stance,vault_synced:h.vault_synced};
 }
 
 // One atomic write on the D1 primary shared by every isolate and client. Use the
 // database's UTC clock, never a caller's as_of. Failed calls are not refunded.
-async function reserveCall(db:D1Database) {
+export async function reserveCall(db:D1Database) {
   const row=await db.prepare(`
     INSERT INTO semantic_daily_usage(utc_day,reserved) VALUES(date('now'),1)
     ON CONFLICT(utc_day) DO UPDATE SET reserved=reserved+1
@@ -87,8 +93,8 @@ async function reserveCall(db:D1Database) {
 
 type Outcome='skipped'|'added'|'low_score'|'invalid_response'|'timeout'|'unavailable'|'daily_limit'|'quota_unavailable'|'input_limit';
 type Request={env:SearchEnv & SemanticEnv; baseline:Baseline; matches:Hit[];
-  projects:string[]; budget:number};
-export async function semanticSupplement({env,baseline,matches,projects,budget}:Request) {
+  projects:string[]; budget:number; types?:string[]; from?:string; to?:string};
+export async function semanticSupplement({env,baseline,matches,projects,budget,types,from,to}:Request) {
   const start=performance.now();
   let calls=0, candidates=0, inputBytes=0;
   const finish=(status:Outcome,hit?:Hit)=>({
@@ -97,7 +103,8 @@ export async function semanticSupplement({env,baseline,matches,projects,budget}:
   });
   const ai=env.AI, query=baseline.query;
   const filtered=automatic(env);
-  if(!ai||!matches.length||!baseline.freshness.notes_root_matches||query.length>240||
+  const vectorsEnabled=filtered&&env.SEMANTIC_VECTORS!=='disabled';
+  if(!ai||(!matches.length&&!vectorsEnabled)||!baseline.freshness.notes_root_matches||query.length>240||
      (!filtered&&!env.SEMANTIC_APPROVED_PAIRS)||env.SEMANTIC_LITE!=='enabled'||env.ACCESS_MODE!=='vault')return finish('skipped');
   if(filtered&&(!plainText(query)||query.trim().length<4||/\b[a-z]{2,10}\d{4,10}\b/i.test(query)))return finish('skipped');
   const controller=new AbortController();
@@ -112,16 +119,51 @@ export async function semanticSupplement({env,baseline,matches,projects,budget}:
       const text=normalizeRecallText(h.summary+' '+h.topic);
       return anchors.some(t=>text.includes(t));
     };
-    const pool=baseline.matches.filter(h=>(h.kind==='memory'||h.kind==='activity')&&
+    const pool=matches.length?baseline.matches.filter(h=>(h.kind==='memory'||h.kind==='activity')&&
       (!projects.length||projects.includes(h.topic))&&!seen.has(h.source.path)&&h.vault_synced&&!h.conflict&&
       (!filtered||(plainText(h.summary)&&related(h)&&(h.kind==='memory'||(projects.length>0&&h.evidence==='observed_action'))))&&
       (h.evidence==='user_statement'||h.evidence==='observed_action')&&h.summary.length<=180&&
-      bytes(JSON.stringify(compact(h)))<=budget);
+      bytes(JSON.stringify(compact(h)))<=budget):[];
     const reviewed=filtered?pool:(await Promise.all(pool.map(async h=>approved.has(await pairDigest(query,h.summary))?h:null)))
       .filter(h=>h!==null);
-    const allowed=await eligible(env,reviewed,baseline.as_of,filtered);
-    const entries=reviewed.filter(h=>allowed.has(h.kind+':'+h.id)).slice(0,maxCandidates);
-    if(!entries.length||controller.signal.aborted)return finish('skipped');
+    const allowed=reviewed.length?await eligible(env,reviewed,baseline.as_of,filtered):new Set<string>();
+    const lexicalEntries=reviewed.filter(h=>allowed.has(h.kind+':'+h.id)).slice(0,maxCandidates);
+    let vectorEntries:Hit[]=[];
+    let vectorStatus:'daily_limit'|'quota_unavailable'|'unavailable'|undefined;
+    if(vectorsEnabled&&!controller.signal.aborted){
+      try {
+        const recalled=await vectorRecallCandidates({
+          env,
+          query,
+          asOf:baseline.as_of,
+          projects,
+          excludePaths:seen,
+          budget,
+          signal:controller.signal,
+          focus:baseline.focus,
+          types,
+          from,
+          to,
+        });
+        calls+=recalled.calls;
+        vectorStatus=recalled.status;
+        const lexicalPaths=new Set(lexicalEntries.map(h=>h.source.path));
+        vectorEntries=recalled.hits
+          .map(item=>item.hit)
+          .filter(h=>!seen.has(h.source.path)&&!lexicalPaths.has(h.source.path)&&plainText(h.summary)&&h.summary.length<=180&&bytes(JSON.stringify(compact(h)))<=budget);
+      } catch {
+        if(controller.signal.aborted)return finish('timeout');
+        vectorStatus='unavailable';
+      }
+    }
+    const entries=vectorEntries.length
+      ?[...lexicalEntries.slice(0,Math.max(0,maxCandidates-vectorEntries.length)),...vectorEntries].slice(0,maxCandidates)
+      :lexicalEntries;
+    if(!entries.length||controller.signal.aborted){
+      if(controller.signal.aborted)return finish('timeout');
+      if(vectorStatus)return finish(vectorStatus);
+      return finish('skipped');
+    }
     const input={query,contexts:entries.map(h=>({text:h.summary})),top_k:1};
     const size=bytes(JSON.stringify(input));
     // Pairwise ranking can repeat the question for every candidate.
@@ -132,7 +174,7 @@ export async function semanticSupplement({env,baseline,matches,projects,budget}:
       if(!slot)return finish('daily_limit');
       if(controller.signal.aborted||slot.utc_day!==new Date().toISOString().slice(0,10))return finish('skipped');
     } catch {return finish('quota_unavailable')}
-    candidates=entries.length;inputBytes=size;calls=1;
+    candidates=entries.length;inputBytes=size;calls+=1;
     const result=decision.safeParse(await ai.run(reranker,input,{signal:controller.signal}));
     if(!result.success)return finish('invalid_response');
     const {id,score}=result.data.response[0], hit=entries[id];

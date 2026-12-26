@@ -2,6 +2,8 @@ import { RE2JS } from 're2js';
 import { z } from 'zod';
 import { safeParts, type ReadEnv } from './read.js';
 import { retryOnBusy } from './read-diagnostics.js';
+import { generatedMirrorSql } from './mirrors.js';
+import { buildLiteralFtsMatch, isMissingFtsTableError, NOTES_FTS_NORMALIZER } from './notes-fts.js';
 
 export interface SearchEnv extends ReadEnv { SEARCH_DB?: D1Database }
 export interface SearchOptions {
@@ -57,19 +59,59 @@ export function findLines(note: IndexedNote, options: SearchOptions, afterLine =
   }
   return hits;
 }
+interface IndexCounts {
+  notes: number;
+  oldestIndexedAt: string | null;
+  newestIndexedAt: string | null;
+  searchableNotes: number;
+  ftsIndexedNotes: number;
+}
 export async function indexStatus(env: SearchEnv) {
   if (!env.SEARCH_DB) throw new Error('Note full-text index is not configured.');
   const db = env.SEARCH_DB;
+  const mirrorSql = generatedMirrorSql('notes.path');
+  const loadCounts = async (): Promise<IndexCounts | null> => {
+    try {
+      return await db.prepare(
+        `SELECT COUNT(*) AS notes, MIN(notes.indexed_at) AS oldestIndexedAt, MAX(notes.indexed_at) AS newestIndexedAt,
+          COALESCE(SUM(CASE WHEN NOT ${mirrorSql} THEN 1 ELSE 0 END), 0) AS searchableNotes,
+          COALESCE(SUM(CASE WHEN NOT ${mirrorSql} AND m.path IS NOT NULL AND m.indexed_at = notes.indexed_at AND m.normalizer = ? THEN 1 ELSE 0 END), 0) AS ftsIndexedNotes
+          FROM notes LEFT JOIN notes_fts_meta m ON m.path = notes.path`,
+      ).bind(NOTES_FTS_NORMALIZER).first<IndexCounts>();
+    } catch (error) {
+      if (!isMissingFtsTableError(error)) throw error;
+      const fallback = await db.prepare(
+        `SELECT COUNT(*) AS notes, MIN(indexed_at) AS oldestIndexedAt, MAX(indexed_at) AS newestIndexedAt,
+          COALESCE(SUM(CASE WHEN NOT ${mirrorSql} THEN 1 ELSE 0 END), 0) AS searchableNotes
+          FROM notes`,
+      ).first<Omit<IndexCounts, 'ftsIndexedNotes'>>();
+      return fallback ? { ...fallback, ftsIndexedNotes: 0 } : null;
+    }
+  };
   const [meta, counts] = await retryOnBusy(() => Promise.all([
     db.prepare('SELECT key,value FROM index_meta').all<{ key: string; value: string }>(),
-    db.prepare('SELECT COUNT(*) AS notes, MIN(indexed_at) AS oldestIndexedAt, MAX(indexed_at) AS newestIndexedAt FROM notes').first(),
+    loadCounts(),
   ]));
   const values = Object.fromEntries(meta.results.map(r => [r.key, r.value]));
-  return { ...counts, observedAt: new Date().toISOString(), root: values.root, lastFullScanAt: values.last_full_scan_at || null,
+  const searchableNotes = Number(counts?.searchableNotes ?? 0);
+  const ftsIndexedNotes = Number(counts?.ftsIndexedNotes ?? 0);
+  const ftsReady = searchableNotes > 0 && ftsIndexedNotes === searchableNotes;
+  return {
+    notes: Number(counts?.notes ?? 0),
+    oldestIndexedAt: counts?.oldestIndexedAt ?? null,
+    newestIndexedAt: counts?.newestIndexedAt ?? null,
+    searchableNotes,
+    ftsIndexedNotes,
+    ftsReady,
+    observedAt: new Date().toISOString(),
+    root: values.root,
+    lastFullScanAt: values.last_full_scan_at || null,
     chat_archive_last_error: JSON.parse(values['chat_archive_last_error:'+env.WEBDAV_ROOT] || 'null'),
     episode_last_error: JSON.parse(values['episode_last_error:'+env.WEBDAV_ROOT] || 'null'),
     diagnostic: values.sync_diagnostic || null,
-    initialSource: values.initial_source || null, sync: values.sync_state ? JSON.parse(values.sync_state) : null };
+    initialSource: values.initial_source || null,
+    sync: values.sync_state ? JSON.parse(values.sync_state) : null,
+  };
 }
 
 const filenameCursor = z.object({
@@ -132,8 +174,39 @@ export async function searchContent(env: SearchEnv, options: SearchOptions) {
   const limit = options.limit ?? 30, contextLines = options.contextLines ?? 2;
   if (!Number.isInteger(limit) || limit < 1 || limit > 100 || !Number.isInteger(contextLines) || contextLines < 0 || contextLines > 5) throw new Error('Note search parameters are invalid.');
   const db = env.SEARCH_DB;
-  const root = await retryOnBusy(() => db.prepare("SELECT value FROM index_meta WHERE key='root'").first<string>('value'));
+  let root: string | null = null;
+  let hasFts = false;
+  try {
+    const meta = await retryOnBusy(() =>
+      db.prepare(`SELECT (SELECT value FROM index_meta WHERE key='root') AS root, EXISTS(SELECT 1 FROM "notes_fts_meta" WHERE normalizer=?) AS hasFts`)
+        .bind(NOTES_FTS_NORMALIZER)
+        .first<{ root: string | null; hasFts: number }>(),
+    );
+    root = meta?.root ?? null;
+    hasFts = Boolean(meta?.hasFts);
+  } catch (error) {
+    if (!isMissingFtsTableError(error)) throw error;
+    root = await retryOnBusy(() => db.prepare("SELECT value FROM index_meta WHERE key='root'").first<string>('value'));
+  }
   if (root !== env.WEBDAV_ROOT) throw new Error('Note search index root does not match the permitted vault.');
+  const literalFtsMatch = !options.regex && hasFts ? buildLiteralFtsMatch(options.query) : null;
+  let ftsMatch: string | null = null;
+  if (literalFtsMatch) {
+    try {
+      const coverage = await retryOnBusy(() =>
+        db.prepare(
+          `SELECT COUNT(*) AS total,
+            COALESCE(SUM(CASE WHEN m.path IS NOT NULL AND m.indexed_at = notes.indexed_at AND m.normalizer = ? THEN 1 ELSE 0 END), 0) AS indexed
+            FROM notes LEFT JOIN notes_fts_meta m ON m.path = notes.path`,
+        ).bind(NOTES_FTS_NORMALIZER).first<{ total: number; indexed: number }>(),
+      );
+      if (coverage && coverage.total > 0 && coverage.indexed === coverage.total) {
+        ftsMatch = literalFtsMatch;
+      }
+    } catch (error) {
+      if (!isMissingFtsTableError(error)) throw error;
+    }
+  }
   const signature = JSON.stringify([options.query, path, options.glob || '', !!options.regex, !!options.caseSensitive, contextLines]);
   let afterPath = '', afterLine = 0;
   if (options.cursor) {
@@ -151,6 +224,10 @@ export async function searchContent(env: SearchEnv, options: SearchOptions) {
     const params: (string | number)[] = [afterPath];
     if (path) { conditions.push('(path = ? OR instr(path,?) = 1)'); params.push(path, path + '/'); }
     if (!options.regex) {
+      if (ftsMatch) {
+        conditions.push('path IN (SELECT path FROM notes_fts WHERE atoms MATCH ?)');
+        params.push(ftsMatch);
+      }
       conditions.push(`instr(${options.caseSensitive ? 'content' : 'lower_content'},?) > 0`);
       params.push(options.caseSensitive ? options.query : options.query.toLowerCase());
     }

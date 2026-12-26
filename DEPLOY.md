@@ -1,5 +1,21 @@
 # 最短部署指南
 
+## 1.1.0 全文索引、混合语义召回与自检升级
+
+本版在 `1.0.0` 基础上落地五大升级：统一排除生成镜像目录并修复 750 文件目录截断阻塞、生产级 FTS5 全文预过滤索引（`notes_fts`）、基于 `@cf/baai/bge-m3` 与 D1 `Int8` 量化的多语言语义向量召回、Cloudflare D1 Read Replication Sessions API（`withSession`），以及内置隐私安全只读自检工具 `get_bridge_diagnostics`。完整说明与回滚步骤见 [1.1.0 升级说明](docs/v1.1-upgrade.md)。
+
+升级前先按自己的流程备份目标 D1，保留现有私有 `wrangler.jsonc` 中的 Secrets、KV、D1 绑定、自定义变量及 `triggers.crons`，再执行可重复增量迁移并部署（若从 `0.11.x` 跨版本升级，请先执行 `migrations/0008_perf_indexes.sql`）：
+
+```sh
+npx wrangler d1 execute obsidian-context-search --remote --file migrations/0009_v1_1_fts_and_vectors.sql --yes
+npm run deploy
+```
+
+- **无需重新授权**：本版不改动 OAuth scopes 或 KV 令牌结构，新增的 `get_bridge_diagnostics` 仅需既有 `context:read` 权限，客户端刷新工具列表即可使用。
+- **渐进补建与零空闲写入**：部署后后台 Cron 自动按批补建 `notes_fts`（每轮 25 篇）并在启用语义配置时增量嵌入结构化摘要（每轮 20 条）；补齐后恢复空闲 0 写入。首次完整扫描完成后会自动清理旧版残留镜像行。
+- **可选开关与 D1 Read Replication**：默认启用 D1 Read Sessions API（设 `D1_READ_SESSIONS=disabled` 可关闭），按需在 Cloudflare Dashboard → D1 Settings 开启 Read Replication 即可就近读副本；已启用 `SEMANTIC_LITE=enabled` + `SEMANTIC_POLICY=filtered-v1` + `AI` 绑定时默认自动启用语义向量（设 `SEMANTIC_VECTORS=disabled` 可关闭）。
+- **验证与回滚**：部署后请求 `/health` 确认返回 `version: "1.1.0"`，并调用 `get_bridge_diagnostics` 核对 `notes_fts`、`mirror_notes` 与 `warnings`；如需回滚至 `1.0.0`，直接回退 Worker 部署即可，保留 `0009` 新增派生表，无需 `DROP TABLE`。
+
 ## 1.0.0 性能与稳定性大版本升级
 
 本版聚焦 Cloudflare D1 单线程锁竞争（`category: database; reason: busy`）与长期数据增长优化：新增 3 个纯增量部分/表达式索引、读路径查询物化与指数退避重试（`retryOnBusy`）、低写入顺序化 Cron 调度及按项目增量视图刷新，完整技术说明与回滚步骤见 [1.0.0 性能与稳定性升级说明](docs/v1-scalability-upgrade.md)。

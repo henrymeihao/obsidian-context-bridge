@@ -8,7 +8,9 @@
 
 [ChatGPT 主动记忆规则与验收用例](docs/proactive-episode.md)覆盖日常经历、未决问题和观点变化，依赖用户授权与客户端调用。
 
-当前 `1.0.0` 版本针对 Cloudflare D1 单线程锁竞争与长期数据增长完成大版本性能与稳定性重构：新增纯增量部分/表达式索引（`migrations/0008_perf_indexes.sql`）、物化词法候选与索引化更正查询、全读路径 `retryOnBusy` 退避重试，以及顺序化低写入 Cron 与按项目增量视图刷新；从 `0.11.x` 升级无需重新授权，详见 [1.0.0 性能与稳定性升级说明](docs/v1-scalability-upgrade.md)。
+当前 `1.1.0` 版本在 `1.0.0` 性能底座之上新增五大升级：统一排除生成镜像目录修复 750 文件截断阻塞、生产级 FTS5 全文索引（`notes_fts`）、多语言 `@cf/baai/bge-m3` D1 `Int8` 语义向量混合召回、Cloudflare D1 Read Replication Sessions API（`withSession`），以及隐私安全只读自检工具 `get_bridge_diagnostics`；升级执行 `migrations/0009_v1_1_fts_and_vectors.sql`，无需重新授权，详见 [1.1.0 升级说明](docs/v1.1-upgrade.md)。
+
+此前 `1.0.0` 版本针对 Cloudflare D1 单线程锁竞争与长期数据增长完成大版本性能与稳定性重构：新增纯增量部分/表达式索引（`migrations/0008_perf_indexes.sql`）、物化词法候选与索引化更正查询、全读路径 `retryOnBusy` 退避重试，以及顺序化低写入 Cron 与按项目增量视图刷新；详见 [1.0.0 性能与稳定性升级说明](docs/v1-scalability-upgrade.md)。
 
 ### 1.0.0 实测性能提升
 
@@ -31,7 +33,8 @@
 | `list_context` | 实时浏览目录和 Markdown 文件，支持分页 |
 | `search_context` | 默认搜索正文；`mode=filename_indexed` 快速检索已索引的文件名/路径，支持正则、大小写、目录和 glob；`mode=filename` 保留实时、字面、不区分大小写的文件名检索 |
 | `read_context` | 实时读取正文，支持行范围或字符分页，返回路径、行号、ETag 和引用标识 |
-| `context_index_status` | 查询索引数量、更新时间及增量扫描进度 |
+| `context_index_status` | 查询索引数量、更新时间、FTS5 就绪度及增量扫描进度 |
+| `get_bridge_diagnostics` | vault 模式下，返回脱敏运行健康报告（表行数、性能/FTS5/向量索引状态、待同步队列、D1 会话支持及确定性告警码） |
 | `append_diet_record` | 单独授权后，仅向根目录已有的 `饮食记录.md` 追加带日期记录 |
 | `get_activity_context` | vault 模式下，从活动数据库读取近期活动、稳定项目 ID、各任务最新明确记录及同步状态 |
 | `append_activity` | vault 模式下，单独授权后记录活动，持久排队并同步到 `Agent共享/`；生成最近动态和项目视图 |
@@ -62,7 +65,7 @@ npm run check
 npm test
 ```
 
-258 项自动测试（236 项核心单测/集成测试 + 22 项索引原型测试）使用虚构数据和模拟网络，不读取个人笔记、不连接生产服务。除 OAuth、MCP 读取、饮食与活动写入权限隔离、幂等、活动重试/更正/分页/并发、增量迁移及 `1.0.0` 索引查询计划与低写入 Cron 回归外，还覆盖自动检索路由、项目实体解析、历史决策、年度维度检索、当前来源发现、实时来源校验、显式过滤边界和读取预算。它们在 Node / Workers 模拟环境运行，不代替真实浏览器、生产 Workers 或客户端连接验收；模拟环境不会启用 Workers 专属 CIMD。`node:sqlite` 的实验性提示不代表测试失败。
+288 项自动测试（266 项核心单测/集成测试 + 22 项索引原型测试）使用虚构数据和模拟网络，不读取个人笔记、不连接生产服务。除 OAuth、MCP 读取、饮食与活动写入权限隔离、幂等、活动重试/更正/分页/并发、增量迁移、`1.0.0` 索引查询计划与低写入 Cron 回归，以及 `1.1.0` 镜像排除、FTS5 倒排等价与 `zoverflow` 兜底、`bge-m3` Int8 混合语义向量、D1 Read Sessions 与 `get_bridge_diagnostics` 回归外，还覆盖自动检索路由、项目实体解析、历史决策、年度维度检索、当前来源发现、实时来源校验、显式过滤边界和读取预算。它们在 Node / Workers 模拟环境运行，不代替真实浏览器、生产 Workers 或客户端连接验收；模拟环境不会启用 Workers 专属 CIMD。`node:sqlite` 的实验性提示不代表测试失败。
 
 ## 数据范围与限制
 
@@ -80,10 +83,10 @@ npm test
 - `src/`：OAuth、WebDAV、搜索、增量索引、受限追加和 Activity 子系统。
 - `test/`：虚构测试夹具与测试。
 - `schema.sql`：空表结构，不包含笔记数据。
-- `migrations/`：增量数据库迁移脚本（如 `0001_shared_activity.sql` 至 `0008_perf_indexes.sql` 性能优化索引），均不重建索引。
+- `migrations/`：增量数据库迁移脚本（`0001_shared_activity.sql` 至 `0008_perf_indexes.sql` 性能索引及 `0009_v1_1_fts_and_vectors.sql` FTS5 与语义向量表），均不重建索引。
 - `skills/`：通用 ChatGPT / Codex 读写规则与安装说明，无个人看板规则。
 - `examples/`：虚构活动 JSON 和示例 Vault，静态样例不是数据库导入。
-- `docs/`：[架构](docs/architecture.md)、[字段与语义](docs/activity-schema.md)、[安全边界](docs/security.md)、[验收步骤](docs/demo.md)及 [1.0.0 升级说明](docs/v1-scalability-upgrade.md)。
+- `docs/`：[架构](docs/architecture.md)、[字段与语义](docs/activity-schema.md)、[安全边界](docs/security.md)、[验收步骤](docs/demo.md)、[1.0.0 升级说明](docs/v1-scalability-upgrade.md)及 [1.1.0 升级说明](docs/v1.1-upgrade.md)。
 - `wrangler.example.jsonc`：无真实账号和资源 ID 的配置模板。
 - `scripts/create-owner-key.mjs`：本机生成管理员密钥和对应哈希。
 - `scripts/init-index.mjs`：初始化空索引的根目录，无需上传本地笔记。

@@ -1,5 +1,7 @@
 import { listDirectory, readNote, type Entry } from './read.js';
 import { type SearchEnv } from './search.js';
+import { isGeneratedMirrorDir, isGeneratedMirrorPath, generatedMirrorSql } from './mirrors.js';
+import { upsertNoteFts, deleteNoteFts } from './notes-fts.js';
 export interface SyncEnv extends SearchEnv {
   SYNC_INTERVAL_MINUTES?: string;
 }
@@ -17,6 +19,7 @@ interface SyncState {
  deferred?: { path: string; offset: number; entry?: Entry }[];
  checkpointAt?: string; lastProgressAt?: string;
  retiredDirectories?: number;
+ truncatedDirCount?: number;
  // Only a traversal started at the root by this implementation may prune.
  pruneSafe?: boolean; rescanReason?: string;
  scanVersion?: number; rootComplete?: boolean; sweepBlocked?: boolean;
@@ -25,8 +28,25 @@ interface SyncState {
 }
 const MAX_SCAN_AGE_MS = 24 * 60 * 60 * 1000;
 function freshScan(previous?: SyncState): SyncState {
-  return {generation:new Date().toISOString(),queue:[{path:'',offset:0}],pending:[],complete:false,skipped:[],pruneSafe:true,scanVersion:2,rootComplete:false,phase:'scan',retries:{},deferred:[],
+  return {generation:new Date().toISOString(),queue:[{path:'',offset:0}],pending:[],complete:false,skipped:[],truncatedDirCount:0,pruneSafe:true,scanVersion:2,rootComplete:false,phase:'scan',retries:{},deferred:[],
     ...(previous?{rescanReason:'expired_or_untrusted_generation',retiredDirectories:previous.retiredDirectories,lastProgressAt:previous.lastProgressAt}:{})};
+}
+async function pruneLegacyMirrorRows(db: D1Database) {
+  const mirrorWhere = generatedMirrorSql('path');
+  const legacyNote = await db.prepare(`SELECT 1 FROM notes WHERE ${mirrorWhere} LIMIT 1`).first();
+  if (legacyNote) {
+    await db.prepare(`DELETE FROM notes WHERE ${mirrorWhere}`).run();
+  }
+  try {
+    const legacyFtsMeta = await db.prepare(`SELECT 1 FROM notes_fts_meta WHERE ${mirrorWhere} LIMIT 1`).first();
+    if (legacyNote || legacyFtsMeta) {
+      await db.prepare(`DELETE FROM notes_fts WHERE ${mirrorWhere}`).run();
+      await db.prepare(`DELETE FROM notes_fts_meta WHERE ${mirrorWhere}`).run();
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!/no such table/i.test(message)) throw error;
+  }
 }
 const isoTime = (value:string|null|undefined) => value && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : null;
 export function syncErrorCode(error: unknown): string {
@@ -87,9 +107,16 @@ async function runSync(env: SyncEnv, fetcher: typeof fetch) {
     return JSON.stringify(rest);
   };
   let lastSnapshot = saved && !isFresh ? snapshot() : '';
-  for (const item of [...state.deferred]) if ((state.retries[item.path]?.after ?? 0) <= Date.now()) {
-    if (item.entry) state.pending.push(item.entry); else state.queue.push({path:item.path,offset:item.offset});
-    state.deferred.splice(state.deferred.indexOf(item),1);
+  for (const item of [...state.deferred]) {
+    if (item.entry ? isGeneratedMirrorPath(item.entry.path) : isGeneratedMirrorDir(item.path)) {
+      state.deferred.splice(state.deferred.indexOf(item), 1);
+      delete state.retries[item.path];
+      continue;
+    }
+    if ((state.retries[item.path]?.after ?? 0) <= Date.now()) {
+      if (item.entry) state.pending.push(item.entry); else state.queue.push({path:item.path,offset:item.offset});
+      state.deferred.splice(state.deferred.indexOf(item),1);
+    }
   }
   const checkpoint = async () => {
     const snap = snapshot();
@@ -102,7 +129,10 @@ async function runSync(env: SyncEnv, fetcher: typeof fetch) {
   const deleteVerifiedMissing = async (path:string) => {
     // No absence inference from a directory listing: this path just returned GET 404.
     const deleted=await db.prepare('DELETE FROM notes WHERE path=? AND seen_generation<>? RETURNING path').bind(path,state.generation).first<{path:string}>();
-    if(deleted)(state.deletions??=[]).push({path,reason:'verified_note_404',verifiedAt:new Date().toISOString()});
+    if(deleted){
+      await deleteNoteFts(db, path);
+      (state.deletions??=[]).push({path,reason:'verified_note_404',verifiedAt:new Date().toISOString()});
+    }
   };
   try {
     while (requests < 10 && Date.now() < deadline && (state.pending.length || state.queue.length || state.sweepQueue?.length)) {
@@ -111,9 +141,17 @@ async function runSync(env: SyncEnv, fetcher: typeof fetch) {
         if(state.scanVersion!==2 || !state.pruneSafe || !state.rootComplete || state.sweepBlocked || state.skipped.length || !Number.isFinite(age) || age<0 || age>MAX_SCAN_AGE_MS) {
           state=freshScan(state);await checkpoint();break;
         }
+        for (let i = state.sweepQueue!.length - 1; i >= 0; i--) {
+          if (isGeneratedMirrorPath(state.sweepQueue![i].path)) {
+            delete state.retries[state.sweepQueue![i].path];
+            state.sweepQueue!.splice(i, 1);
+          }
+        }
+        if (!state.sweepQueue!.length) break;
         const index=state.sweepQueue!.findIndex(item=>!item.after||item.after<=Date.now());
         if(index<0)break;
-        const item=state.sweepQueue![index];requests++;
+        const item=state.sweepQueue![index];
+        requests++;
         try {
           await readNote(env,item.path,fetcher,{length:1});
           // Still exists: preserve its indexed content; the next scan can refresh it.
@@ -133,6 +171,11 @@ async function runSync(env: SyncEnv, fetcher: typeof fetch) {
       try {
       if (state.pending.length) {
         const entry = state.pending[0];
+        if (isGeneratedMirrorPath(entry.path)) {
+          state.pending.shift();
+          delete state.retries[entry.path];
+          continue;
+        }
         requests++;
         try {
           // Two copies (original and folded) must fit in one D1 row.
@@ -146,9 +189,11 @@ async function runSync(env: SyncEnv, fetcher: typeof fetch) {
             if (part.etag !== note.etag) throw new Error('File changed during indexing');
           }
           if (new TextEncoder().encode(content).length > 500 * 1024) throw new Error('Index size limit');
+          const indexedAt = new Date().toISOString();
           await db.prepare(`INSERT INTO notes(path,content,lower_content,bytes,modified,etag,indexed_at,seen_generation) VALUES(?,?,?,?,?,?,?,?)
             ON CONFLICT(path) DO UPDATE SET content=excluded.content,lower_content=excluded.lower_content,bytes=excluded.bytes,modified=excluded.modified,etag=excluded.etag,indexed_at=excluded.indexed_at,seen_generation=excluded.seen_generation`)
-            .bind(entry.path, content, content.toLowerCase(), new TextEncoder().encode(content).length, isoTime(note.lastModified || entry.lastModified), note.etag || entry.etag || null, new Date().toISOString(), state.generation).run();
+            .bind(entry.path, content, content.toLowerCase(), new TextEncoder().encode(content).length, isoTime(note.lastModified || entry.lastModified), note.etag || entry.etag || null, indexedAt, state.generation).run();
+          await upsertNoteFts(db, entry.path, content, indexedAt);
           state.pending.shift();
           delete state.retries[entry.path]; state.lastProgressAt = new Date().toISOString();
         } catch (error) {
@@ -163,11 +208,19 @@ async function runSync(env: SyncEnv, fetcher: typeof fetch) {
         await checkpoint(); continue;
       }
       const current = state.queue[0];
+      if (isGeneratedMirrorDir(current.path)) {
+        state.queue.shift();
+        delete state.retries[current.path];
+        continue;
+      }
       requests++;
       const page = await listDirectory(env, current.path, current.offset, 200, fetcher);
-      if (page.serverMayHaveMore && !state.skipped.includes('[directory listing may be truncated]')) state.skipped.push('[directory listing may be truncated]');
+      if (page.serverMayHaveMore) {
+        if (current.offset === 0 || !state.truncatedDirCount) state.truncatedDirCount = (state.truncatedDirCount ?? 0) + 1;
+        if (!state.skipped.includes('[directory listing may be truncated]')) state.skipped.push('[directory listing may be truncated]');
+      }
       if(current.path==='' && page.nextOffset==null)state.rootComplete=true;
-      const entries = page.entries.filter(e => e.type === 'note');
+      const entries = page.entries.filter(e => e.type === 'note' && !isGeneratedMirrorPath(e.path));
       const old = entries.length ? await db.prepare('SELECT path,bytes,modified,etag FROM notes WHERE path IN (SELECT value FROM json_each(?))')
         .bind(JSON.stringify(entries.map(e => e.path))).all<{ path: string; bytes: number; modified: string | null; etag: string | null }>() : { results: [] };
       const map = new Map(old.results.map(r => [r.path, r]));
@@ -185,7 +238,7 @@ async function runSync(env: SyncEnv, fetcher: typeof fetch) {
             modified = COALESCE(json_extract(j.value, '$.modified'), notes.modified)
         FROM json_each(?) AS j
         WHERE notes.path = json_extract(j.value, '$.path')`).bind(state.generation, JSON.stringify(unchanged)).run();
-      for (const entry of page.entries) if (entry.type === 'directory') state.queue.push({ path: entry.path, offset: 0 });
+      for (const entry of page.entries) if (entry.type === 'directory' && !isGeneratedMirrorDir(entry.path)) state.queue.push({ path: entry.path, offset: 0 });
       if (page.nextOffset == null) state.queue.shift(); else current.offset = page.nextOffset;
       delete state.retries[workPath]; state.lastProgressAt = new Date().toISOString();
       } catch (error) {
@@ -217,12 +270,15 @@ async function runSync(env: SyncEnv, fetcher: typeof fetch) {
       } else {
         const eligible=state.rootComplete && !state.sweepBlocked && !state.skipped.length;
         if(eligible && state.phase!=='verify') {
-          const candidates=await db.prepare('SELECT path FROM notes WHERE seen_generation<>? ORDER BY path').bind(state.generation).all<{path:string}>();
+          const candidates=await db.prepare(`SELECT path FROM notes WHERE seen_generation<>? AND NOT ${generatedMirrorSql('path')} ORDER BY path`).bind(state.generation).all<{path:string}>();
           state.phase='verify';state.sweepQueue=candidates.results.map(r=>({path:r.path}));
         }
         if(!state.sweepQueue?.length) {
           // No global DELETE: every removed index row has its own live GET 404.
-          if(eligible)await db.prepare("INSERT OR REPLACE INTO index_meta(key,value) VALUES('last_full_scan_at',?)").bind(new Date().toISOString()).run();
+          if(eligible){
+            await pruneLegacyMirrorRows(db);
+            await db.prepare("INSERT OR REPLACE INTO index_meta(key,value) VALUES('last_full_scan_at',?)").bind(new Date().toISOString()).run();
+          }
           state.complete = true;
           state.nextScanAfter = Date.now() + syncIntervalMinutes(env) * 60000;
         }
