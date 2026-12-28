@@ -52,7 +52,7 @@ test('fresh OAuth + PKCE + MCP read, scoped append and idempotent retry', async 
     assert.equal(page.status,200);assert.ok(!html.includes('integration <test>'));
     assert.equal(page.headers.get('referrer-policy'),'same-origin');
     assert.equal(page.headers.get('x-content-type-options'),'nosniff');
-    assert.ok(page.headers.get('content-security-policy').includes("form-action 'self';"));
+    assert.ok(page.headers.get('content-security-policy').includes("form-action 'self' https://client.example;"));
     const handle=html.match(/name="handle" value="([^"]+)"/)[1];
     const cookie=page.headers.getSetCookie().map(s=>s.split(';')[0]).join('; ');
     return {handle,cookie};

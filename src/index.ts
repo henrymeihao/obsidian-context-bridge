@@ -231,7 +231,18 @@ async function clearMetaIfPresent(db: D1Database, key: string) {
 }
 
 const escape = (s: string) => s.replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
-const consentPolicy = "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+function consentPolicyFor(redirectUri: string): string {
+  const formSources = new Set(["'self'"]);
+  try {
+    const u = new URL(redirectUri);
+    if (u.protocol === 'https:' || u.protocol === 'http:') {
+      formSources.add(u.origin);
+    } else if (/^[a-z][a-z0-9+.-]*:$/.test(u.protocol) && !['javascript:', 'data:', 'file:', 'blob:'].includes(u.protocol)) {
+      formSources.add(u.protocol);
+    }
+  } catch {}
+  return `default-src 'none'; form-action ${[...formSources].join(' ')}; frame-ancestors 'none'; base-uri 'none'`;
+}
 
 function continueToClient(redirectTo: string, headers: Headers) {
   headers.set('Location', redirectTo);
@@ -289,7 +300,7 @@ const defaultHandler = {
         // Keep Origin on same-origin HTML form POSTs; no-referrer turns it into null.
         // Cross-origin navigations still receive no Referer.
         consent.headers.set('Referrer-Policy', 'same-origin');
-        consent.headers.set('Content-Security-Policy', consentPolicy);
+        consent.headers.set('Content-Security-Policy', consentPolicyFor(auth.redirectUri));
         return new Response(`<!doctype html><meta charset="utf-8"><title>Obsidian Context Bridge</title>
 <h1>允许访问 Obsidian 笔记库？</h1><p>客户端：${escape(displayClientName)}</p>
 <p>发布域名：${escape(displayClientDomain || '未验证（动态注册）')}</p>
